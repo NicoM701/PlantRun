@@ -3,6 +3,8 @@ export const METRICS = Object.freeze([
   { key: "temperature", label: "Temperatur", icon: "mdi:thermometer", unit: "°C" },
   { key: "humidity", label: "Luftfeuchte", icon: "mdi:water-outline", unit: "%" },
   { key: "light", label: "Licht", icon: "mdi:white-balance-sunny", unit: "lx" },
+  { key: "conductivity", label: "Leitfähigkeit", icon: "mdi:flash-outline", unit: "mS/cm" },
+  { key: "power", label: "Leistung", icon: "mdi:flash-outline", unit: "W" },
   { key: "energy", label: "Energie", icon: "mdi:lightning-bolt-outline", unit: "kWh" },
 ]);
 
@@ -127,11 +129,11 @@ export function daysSince(value, end = new Date()) {
 }
 
 export function runName(run) {
-  return String(run?.friendly_name || run?.name || run?.plant?.nickname || run?.plant?.name || "Unbenannter Lauf");
+  return String(run?.friendly_name || run?.name || run?.nickname || run?.plant?.nickname || run?.plant?.name || "Unbenannter Lauf");
 }
 
 export function plantName(run) {
-  return String(run?.plant?.nickname || run?.plant?.name || run?.friendly_name || run?.name || "Unbenannte Pflanze");
+  return String(run?.nickname || run?.plant?.nickname || run?.plant?.name || run?.friendly_name || run?.name || "Unbenannte Pflanze");
 }
 
 export function cultivarName(run) {
@@ -140,7 +142,7 @@ export function cultivarName(run) {
     (typeof strain === "string" ? strain : strain?.name)
       || run?.plant?.cultivar?.name
       || run?.cultivar?.name
-      || "Sorte nicht erfasst",
+      || "Strain nicht erfasst",
   );
 }
 
@@ -202,13 +204,17 @@ export function durationRange(run) {
     const high = Number.isFinite(maximum) ? maximum : minimum;
     return { minimum: low, maximum: high, label: `${low}–${high} Tage` };
   }
-  const legacy = Number(run?.base_config?.target_days || run?.cultivar?.flower_window_days);
+  const legacy = Number(run?.base_config?.target_days);
   return Number.isFinite(legacy) ? { minimum: legacy, maximum: legacy, label: `${legacy} Tage` } : null;
 }
 
 export function harvestEstimate(run) {
   const explicit = run?.harvest_estimate || run?.plant?.harvest_estimate || {};
   if (explicit?.from || explicit?.to) return `${formatDate(explicit.from || explicit.to)} bis ${formatDate(explicit.to || explicit.from)}`;
+  const duration = run?.plant?.strain?.duration || run?.duration || run?.plant?.duration || run?.cultivar?.duration;
+  // Flowering-only and unknown start events do not describe the whole run.
+  if (duration && (!/seed.to.harvest|samen bis ernte|total|gesamt|cycle/i.test(duration.meaning)
+      || !/^(seed|planting|sowing|aussaat|samen|pflanzung)$/i.test(duration.start_event))) return "Noch keine Schätzung";
   const range = durationRange(run);
   const start = Date.parse(runStart(run));
   if (!range || !Number.isFinite(start)) return "Noch keine Schätzung";
@@ -224,7 +230,8 @@ export function bindingsFor(run, tent) {
 }
 
 export function bindingForMetric(run, tent, metric) {
-  return bindingsFor(run, tent).find((binding) => binding?.metric_type === metric && !binding?.ended_at) || null;
+  const periods = bindingPeriods(run, tent, metric);
+  return periods.find(period => isArchived(run) || !period.ended_at) || null;
 }
 
 export function entityIdFor(binding) {
@@ -246,26 +253,271 @@ export function targetFor(run, metric) {
 }
 
 export function chartStats(points) {
-  const values = array(points).map((point) => Number(point?.value)).filter(Number.isFinite);
-  if (!values.length) return null;
-  return {
-    minimum: Math.min(...values),
-    maximum: Math.max(...values),
-    average: values.reduce((sum, value) => sum + value, 0) / values.length,
-    current: values.at(-1),
-  };
+  let minimum = Infinity, maximum = -Infinity, sum = 0, count = 0, current;
+  for (const point of array(points)) {
+    if (!Number.isFinite(point.value)) continue;
+    current = point.value;
+    minimum = Math.min(minimum, current);
+    maximum = Math.max(maximum, current);
+    sum += current;
+    count++;
+  }
+  return count ? { minimum, maximum, average: sum / count, current } : null;
 }
 
 export function chartPath(points, width = 720, height = 220) {
-  const usable = array(points).filter((point) => Number.isFinite(Number(point?.value)) && Number.isFinite(Date.parse(point?.timestamp)));
-  if (usable.length < 2) return "";
-  const values = usable.map((point) => Number(point.value));
-  const minimum = Math.min(...values);
-  const maximum = Math.max(...values);
-  const range = Math.max(0.0001, maximum - minimum);
-  return usable.map((point, index) => {
-    const x = (index / (usable.length - 1)) * width;
-    const y = height - ((Number(point.value) - minimum) / range) * height;
-    return `${index ? "L" : "M"}${x.toFixed(1)} ${y.toFixed(1)}`;
+  if (points.length < 2) return "";
+  const {minimum, maximum} = chartStats(points);
+  const start = Date.parse(points[0].timestamp);
+  const span = Date.parse(points.at(-1).timestamp) - start;
+  if (span <= 0) return "";
+  // Only reduce the drawn path. Keep both extrema of each pixel column.
+  const columns = new Map();
+  points.forEach((point,index) => {
+    const x = Math.floor(width * (Date.parse(point.timestamp) - start) / span);
+    const column = columns.get(x) || [index,index];
+    if (point.value < points[column[0]].value) column[0] = index;
+    if (point.value > points[column[1]].value) column[1] = index;
+    columns.set(x,column);
+  });
+  const indices = new Set([0,...Array.from(columns.values()).flat(),points.length - 1]);
+  return [...indices].sort((a,b) => a-b).map(i => {
+    const x = width * (Date.parse(points[i].timestamp) - start) / span;
+    const y = maximum === minimum ? height / 2 : 5 + (height - 10) * (maximum - points[i].value) / (maximum - minimum);
+    return `${i ? "L" : "M"}${x.toFixed(1)} ${y.toFixed(1)}`;
   }).join(" ");
+}
+
+export function bindingPeriods(run, tent, metric) {
+  const start = Date.parse(runStart(run));
+  const end = Date.parse(runEnd(run));
+  return bindingsFor(run, tent)
+    .filter(b => b.metric_type === metric)
+    .map(b => ({
+      ...b,
+      from: Math.max(start, b.started_at ? Date.parse(b.started_at) : start),
+      until: Math.min(end, b.ended_at ? Date.parse(b.ended_at) : end),
+    }))
+    .filter(b => b.from <= b.until)
+    .sort((a, b) => b.until - a.until || Number(a.owner_type === "tent") - Number(b.owner_type === "tent"));
+}
+
+export const localDay = value => dateTimeLocal(value).slice(0, 10);
+
+export function stageLabel(stage) {
+  return new Map([
+    ["Germination", "Keimung"], ["Seedling", "Sämling"], ["Vegetative", "Wachstum"],
+    ["Flowering", "Blüte"], ["Harvested", "Geerntet"],
+  ]).get(stage) || stage;
+}
+
+export function recentDays(entries, now = new Date()) {
+  const days = new Map();
+  for (let offset = 6; offset >= 0; offset--) {
+    const date = new Date(now);
+    date.setDate(now.getDate() - offset);
+    const key = localDay(date);
+    days.set(key, { key, date, entries: [] });
+  }
+  for (const entry of entries) {
+    if (Date.parse(entry.occurred_at) <= now.getTime()) days.get(localDay(entry.occurred_at))?.entries.push(entry);
+  }
+  return [...days.values()];
+}
+
+export function journalRows(state) {
+  const byId = new Map(state.journal_entries.map(entry => [entry.id, { entry, runs: [] }]));
+  for (const run of state.runs) {
+    for (const entry of run.journal_entries) {
+      if (!byId.has(entry.id)) byId.set(entry.id, { entry, runs: [] });
+      byId.get(entry.id).runs.push(run);
+    }
+  }
+  return [...byId.values()].sort((a, b) => Date.parse(b.entry.occurred_at) - Date.parse(a.entry.occurred_at));
+}
+
+// A round is derived from dated journal facts. No daily flags or streaks are stored.
+export function dailyRound(runs, now = new Date()) {
+  const active = runs.filter(run => !isArchived(run));
+  const today = localDay(now);
+  const pending = active.filter(run => !run.journal_entries.some(entry =>
+    Date.parse(entry.occurred_at) <= now.getTime() && localDay(entry.occurred_at) === today));
+  return {active, pending, done:active.length - pending.length, today};
+}
+
+export function careSummary(run, now = new Date()) {
+  const entries = run.journal_entries.filter(entry => Date.parse(entry.occurred_at) <= now.getTime());
+  const water = entries.find(entry => entry.entry_type?.toLowerCase() === "water");
+  const latest = entries[0];
+  const changed = array(run.stage_history).filter(event => Date.parse(event.occurred_at) <= now.getTime()).at(-1);
+  const due = run.journal_entries.filter(entry => !entry.details?.follow_up_done_at &&
+    Date.parse(entry.details?.follow_up_at) <= now.getTime())
+    .sort((a,b) => Date.parse(a.details.follow_up_at) - Date.parse(b.details.follow_up_at))[0];
+  return {water, latest, changed, due};
+}
+
+export function journalKind(entry) {
+  const type = entry.entry_type?.toLowerCase() || "free_text";
+  const picture = entry.attachments?.length > 0;
+  if (type === "free_text" && picture) return ["camera", "Foto"];
+  const kinds = new Map([
+    ["water", ["drop","Gegossen"]], ["inspect", ["inspect","Geprüft"]],
+    ["stage_change", ["sprig","Phasenwechsel"]], ["planting", ["sprig","Gepflanzt"]],
+    ["harvest", ["archive","Ernte"]], ["lighting", ["sun","Licht"]],
+  ]);
+  return kinds.get(type) || ["pen", type === "free_text" ? "Notiz" : entry.entry_type];
+}
+
+export function recordedAmount(entry) {
+  const ml = entry?.details?.amount_ml;
+  return entry?.entry_type?.toLowerCase() === "water" && Number.isFinite(ml) && ml > 0
+    ? `${ml.toLocaleString("de-DE")} ml` : "";
+}
+
+// Compare just the last recorded snapshot with a current reading of the same
+// plant sensor. A reassignment, missing unit or backdated capture breaks the link.
+export function moistureChange(binding, latest, live, now = Date.now()) {
+  const snapshot = latest?.sensor_snapshot;
+  const time = Date.parse(snapshot?.captured_at);
+  const eventTime = Date.parse(latest?.occurred_at);
+  if (!binding || !Number.isFinite(time) || time > now || !Number.isFinite(eventTime)
+      || Math.abs(time - eventTime) > 5 * 60000 || time < binding.from || time > binding.until) return null;
+  const old = String(snapshot[entityIdFor(binding)] || "").trim();
+  if (!/^\d+(?:[.,]\d+)?\s*%$/.test(old) || !live?.value?.endsWith("%")) return null;
+  const previous = parseFloat(old.replace(",","."));
+  const current = Number(live.raw);
+  if (!Number.isFinite(current) || previous > 100 || current < 0 || current > 100) return null;
+  return {previous, current};
+}
+
+// The illustration follows recorded phase changes, never an age estimate.
+const stageArt = new Map([
+  ["germination","seed"],["keimung","seed"],["samen","seed"],["seed","seed"],
+  ["seedling","young"],["sämling","young"],["saemling","young"],["keimling","young"],
+  ["vegetative","leaves"],["vegetativ","leaves"],["wachstum","leaves"],["veg","leaves"],
+  ["flowering","bloom"],["blüte","bloom"],["bluete","bloom"],["blütephase","bloom"],["flower","bloom"],
+  ["harvested","jar"],["geerntet","jar"],["ernte","jar"],["harvest","jar"],
+  ["drying","jar"],["trocknung","jar"],["curing","jar"],
+]);
+
+export function growthArt(stage) {
+  return stageArt.get(String(stage || "").trim().toLowerCase());
+}
+
+export function growthAt(run, at) {
+  if (!at && growthArt(currentStage(run))) return growthArt(currentStage(run));
+  const until = at ? Date.parse(at) : Infinity;
+  for (const event of array(run.stage_history).slice().reverse()) {
+    const art = growthArt(event.to_stage);
+    if (art && Date.parse(event.occurred_at) <= until) return art;
+  }
+  return "neutral";
+}
+
+export function milestones(run, now = new Date()) {
+  const logged = run.journal_entries.filter(entry => Date.parse(entry.occurred_at) <= now.getTime());
+  const days = new Set(logged.map(entry => localDay(entry.occurred_at))).size;
+  const photos = logged.filter(entry => entry.attachments?.length).length;
+  const stages = new Set(array(run.stage_history).filter(event => Date.parse(event.occurred_at) <= now.getTime()).map(event => event.to_stage)).size;
+  const goals = [
+    ["book","Tagebuchstart","Erster Journaltag",days,1],
+    ["camera","Schnappschuss","Ein Eintrag mit Foto",photos,1],
+    ["sprig","Wandel","Zwei Phasen erlebt",stages,2],
+    ["sun","Wochenblatt","7 Tage dokumentiert",days,7],
+    ["camera","Zeitreise","5 Einträge mit Foto",photos,5],
+    ["archive","Chronik","30 Tage dokumentiert",days,30],
+  ].map(([glyph,title,label,count,goal]) => ({glyph,title,label,count,goal,earned:count>=goal}));
+  return {days,photos,goals,earned:goals.filter(goal=>goal.earned).length};
+}
+
+const sensorUnits = {
+  temperature:["°c","°f","k"], soil_moisture:["%"], humidity:["%"],
+  light:["lx","lux","klx"], power:["w","kw"], energy:["kwh","wh","mwh"], conductivity:["μs/cm","ms/cm","s/m"],
+};
+const deviceClasses = {
+  temperature:"temperature", humidity:"humidity", soil_moisture:"moisture",
+  power:"power", energy:"energy", light:"illuminance", conductivity:"conductivity",
+};
+
+export function sensorProblem(metric, id, entity) {
+  if (!entity) return "Quelle fehlt";
+  const attrs = entity.attributes || {};
+  if (!id.startsWith("sensor.") || (attrs.binding_id && attrs.run_id)) return "Originalsensor wählen";
+  const unit = String(attrs.unit_of_measurement || "").toLowerCase().replace("µ","μ");
+  if (["unavailable","unknown",""].includes(entity.state)) return "Nicht verfügbar";
+  if (!Number.isFinite(Number(entity.state))) return "Kein Messwert";
+  if (!sensorUnits[metric]?.includes(unit)) return "Einheit prüfen";
+  const device = attrs.device_class;
+  if (device && device !== deviceClasses[metric]) return "Sensortyp prüfen";
+  if (!device && unit === "%") {
+    const name = (id + " " + (attrs.friendly_name || "")).toLowerCase();
+    if (/battery|batterie|akku/.test(name)) return "Sensortyp prüfen";
+    const soil = /moisture|boden|soil|substrat/.test(name);
+    if ((metric === "humidity" && soil) || (metric === "soil_moisture" && !soil && /humidity|luftfeucht/.test(name))) return "Sensortyp prüfen";
+  }
+  return "";
+}
+
+export function bindingIssue(binding, state, entities) {
+  const id = entityIdFor(binding);
+  const issue = sensorProblem(binding.metric_type, id, entities[id]);
+  if (issue) return issue;
+  if (!["soil_moisture","conductivity"].includes(binding.metric_type)) return "";
+  if (binding.owner_type === "tent") return "Gemeinsamer Zeltwert";
+  if (state.runs.filter(run => !isArchived(run) && run.bindings.some(b => !b.ended_at && entityIdFor(b) === id)).length > 1)
+    return "Mehreren Pflanzen zugeordnet";
+  return "";
+}
+
+// A starting profile, not a plant-health prediction. User ranges remain tied to
+// this exact sensor assignment and unit, so replacing a sensor starts fresh.
+export function rangeFor(binding, unit, run = null) {
+  if (!binding || binding.metric_type === "energy") return null;
+  if (binding.target != null) return binding.target.unit === unit ? binding.target : null;
+  const phase = run && metricDefinition(binding.metric_type).unit === unit && targetFor(run,binding.metric_type);
+  if (phase) return {...phase, unit, phase:true};
+  const initial = {
+    temperature:unit === "°C" ? [18,28] : unit === "°F" ? [64.4,82.4] : null,
+    humidity:unit === "%" ? [40,70] : null,
+    soil_moisture:unit === "%" ? [20,65] : null,
+  }[binding.metric_type];
+  return initial ? {minimum:initial[0],maximum:initial[1],unit,initial:true} : null;
+}
+
+export function gaugeReading(binding, entity, issue, run = null) {
+  const unit = entity?.attributes?.unit_of_measurement || "";
+  const value = Number(entity?.state);
+  const target = rangeFor(binding,unit,run);
+  if (issue || !Number.isFinite(value) || !String(entity?.state ?? "").trim()) {
+    return {key:"fault",label:issue || "Kein Wert",target:null};
+  }
+  if (!target) {
+    return binding?.target?.unit && binding.target.unit !== unit
+      ? {key:"fault",label:"Einheit geändert",target:null}
+      : {key:"plain",label:binding?.metric_type === "energy" ? "Zählerstand" : "Ohne Ziel",target:null};
+  }
+  const {minimum,maximum} = target;
+  const span = maximum-minimum;
+  const start = unit === "%" ? 0 : Math.min(value,minimum-span*.65);
+  const end = unit === "%" ? 100 : Math.max(value,maximum+span*.65);
+  const pct = x => Math.min(100,Math.max(0,100*(x-start)/(end-start)));
+  const low = value < minimum;
+  const high = value > maximum;
+  return {key:low || high ? "out" : "good", label:low ? "Zu niedrig" : high ? "Zu hoch" : "Im Ziel",
+    target, left:pct(minimum), right:pct(maximum), point:pct(value)};
+}
+
+export function gaugeSummary(gauges) {
+  const issues = gauges.filter(g => g.key === "fault").length;
+  const outside = gauges.filter(g => g.key === "out").length;
+  const good = gauges.filter(g => g.key === "good").length;
+  if (issues || outside) return {key:"out",label:[
+    outside ? `${outside} außerhalb` : "",issues ? `${issues} prüfen` : "",
+  ].filter(Boolean).join(" · ")};
+  return good ? {key:"good",label:`${good} von ${good} im Ziel`} : {key:"plain",label:"Keine Bewertung"};
+}
+
+export function imageSource(src) {
+  const name = String(src).startsWith("/media/plantrun/journal/") ? "data-photo-url" : "src";
+  return `${name}="${escapeHtml(src)}"`;
 }

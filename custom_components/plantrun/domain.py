@@ -9,6 +9,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import json
+import math
 from typing import Callable, Literal, Mapping
 from uuid import uuid4
 
@@ -128,6 +129,7 @@ class Plant:
     container: str | None = None
     substrate: str | None = None
     cover_attachment_id: str | None = None
+    companion: int = 0
 
 
 @dataclass(frozen=True)
@@ -164,6 +166,7 @@ class SensorBinding:
     entity_id: str
     started_at: datetime
     ended_at: datetime | None = None
+    target: Mapping[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -275,6 +278,7 @@ class PlantRunDomain:
 
         plant = Plant(
             id=self._id_factory("plant"),
+            companion=len(self._plants) % 4,
             tent_id=tent.id,
             name=plant_name,
             strain=deepcopy(draft.strain),
@@ -347,6 +351,7 @@ class PlantRunDomain:
         run_name: str | _Unset = _UNSET,
         nickname: str | None | _Unset = _UNSET,
         plant_name: str | _Unset = _UNSET,
+        companion: int | _Unset = _UNSET,
         strain: StrainIdentity | None | _Unset = _UNSET,
         planted_at: datetime | _Unset = _UNSET,
         image: str | None | _Unset = _UNSET,
@@ -406,6 +411,7 @@ class PlantRunDomain:
         updated_plant = replace(
             plant,
             name=next_plant_name,
+            companion=plant.companion if isinstance(companion, _Unset) else self._companion(companion),
             strain=deepcopy(next_strain),
             image=next_image,
             container=next_container,
@@ -497,6 +503,19 @@ class PlantRunDomain:
         )
         self._journal_entries[entry_id] = replacement
         return deepcopy(replacement)
+
+    def set_follow_up_done(self, entry_id: str, follow_up_at: str, done: bool) -> None:
+        """Only change the scheduled item the user actually saw."""
+        entry = self._journal_entries.get(entry_id)
+        if not entry or entry.details.get("follow_up_at") != follow_up_at:
+            raise ValidationError("Der Termin hat sich geändert. Bitte neu laden.")
+        now = self._aware_time(self._clock(), "clock")
+        details = dict(entry.details)
+        if done:
+            details.setdefault("follow_up_done_at", now.isoformat())
+        else:
+            details.pop("follow_up_done_at", None)
+        self._journal_entries[entry_id] = replace(entry, details=details, updated_at=now)
 
     def delete_journal_entry(self, entry_id: str) -> JournalEntry:
         """Delete one Journal Entry and return the removed record."""
@@ -623,6 +642,33 @@ class PlantRunDomain:
         )
         self._runs[run_id] = updated
         return deepcopy(updated)
+
+    @classmethod
+    def _target(cls, raw: object) -> dict[str, object] | None:
+        """None selects the starting range. An empty mapping disables grading."""
+        if raw is None:
+            return None
+        if not isinstance(raw, Mapping):
+            raise ValidationError("Ungültiger Zielbereich.")
+        if not raw:
+            return {}
+        low, high = raw.get("minimum"), raw.get("maximum")
+        unit = cls._required_text(raw.get("unit"), "unit")
+        if not all(type(v) in (float, int) and -1e12 <= v <= 1e12 and math.isfinite(v)
+                   for v in (low, high)) or low >= high:
+            raise ValidationError("Die Untergrenze muss kleiner als die Obergrenze sein.")
+        if unit == "%" and (low < 0 or high > 100):
+            raise ValidationError("Prozentwerte müssen zwischen 0 und 100 liegen.")
+        return {"minimum": low, "maximum": high, "unit": unit}
+
+    def set_binding_targets(self, targets: Mapping[str, object]) -> None:
+        updates = {}
+        for binding_id, raw in targets.items():
+            binding = self._bindings.get(binding_id)
+            if not binding or binding.ended_at is not None:
+                raise ValidationError("Sensorzuordnung geändert. Bitte neu laden.")
+            updates[binding_id] = replace(binding, target=self._target(raw))
+        self._bindings.update(updates)
 
     def set_sensor_binding(
         self,
@@ -798,6 +844,7 @@ class PlantRunDomain:
                     "container": item.container,
                     "substrate": item.substrate,
                     "cover_attachment_id": item.cover_attachment_id,
+                    "companion": item.companion,
                 }
                 for item in self._plants.values()
             ],
@@ -849,6 +896,7 @@ class PlantRunDomain:
                     "owner": item.owner,
                     "owner_id": item.owner_id,
                     "metric_type": item.metric_type,
+                    **({"target": dict(item.target)} if item.target is not None else {}),
                     "entity_id": item.entity_id,
                     "started_at": item.started_at.isoformat(),
                     "ended_at": item.ended_at.isoformat() if item.ended_at else None,
@@ -959,6 +1007,7 @@ class PlantRunDomain:
                 container=optional_text(raw, "container"),
                 substrate=optional_text(raw, "substrate"),
                 cover_attachment_id=optional_text(raw, "cover_attachment_id"),
+                companion=domain._companion(raw.get("companion", len(domain._plants) % 4)),
             )
             if plant.tent_id not in domain._tents:
                 raise ValidationError("plant references an unknown tent")
@@ -1107,6 +1156,7 @@ class PlantRunDomain:
                 owner=owner,
                 owner_id=text_value(raw, "owner_id"),
                 metric_type=text_value(raw, "metric_type"),
+                target=domain._target(raw.get("target")),
                 entity_id=text_value(raw, "entity_id"),
                 started_at=time_value(raw, "started_at"),
                 ended_at=optional_time(raw, "ended_at"),
@@ -1278,6 +1328,12 @@ class PlantRunDomain:
         for plant_id, plant in self._plants.items():
             if plant.cover_attachment_id in attachment_ids:
                 self._plants[plant_id] = replace(plant, cover_attachment_id=None)
+
+    @staticmethod
+    def _companion(value: object) -> int:
+        if type(value) is not int or value not in range(4):
+            raise ValidationError("Unbekannter Begleiter.")
+        return value
 
     @staticmethod
     def _required_text(value: str, field_name: str) -> str:

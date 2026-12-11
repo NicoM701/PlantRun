@@ -41,7 +41,8 @@
                     "soil_moisture_sensor": "Soil Moisture Sensor",
                     "conductivity_sensor": "Conductivity Sensor",
                     "light_sensor": "Light Sensor (DLI/Lux)",
-                    "energy_sensor": "Power / Energy Sensor"
+                    "power_sensor": "Power sensor (W or kW)",
+                    "energy_sensor": "Energy meter (Wh or kWh)"
                 }
             },
             "manage_run": {

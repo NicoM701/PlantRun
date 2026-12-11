@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.0
+
+- Ship Blattliga and Kleebucht with stage illustrations, albums and optional guided rounds.
+- Show a compact sensor overview and editable green ranges in the tent check.
+- Add a filterable Journal, one-tap entries with undo, follow-ups and optional door reminders.
+- Keep existing v3 runs, journal history and assignments. Retrieve new Journal photos over the authenticated WebSocket.
+- Remove old prototype pages and unused artwork from the integration package.
+- Restart Home Assistant after installation. Door reminders are off by default.
+
 ## 0.8.2
 
 - Prune leftover legacy PlantRun device-registry shells on setup or reload.

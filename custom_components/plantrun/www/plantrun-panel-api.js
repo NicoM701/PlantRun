@@ -18,6 +18,17 @@ export class PlantRunApi {
     return this.hass;
   }
 
+  async doorPrompt(rule) {
+    return this._requireHass().callWS({
+      type:"plantrun/door_prompt",
+      ...(rule ? {rule} : {}),
+    });
+  }
+
+  async photo(url) {
+    return this._requireHass().callWS({type:"plantrun/journal_photo",url});
+  }
+
   async getState() {
     return this._requireHass().callWS({ type: "plantrun/get_state" });
   }
@@ -54,16 +65,14 @@ export class PlantRunApi {
       `history/period/${encodeURIComponent(startIso)}?${query.toString()}`,
     );
     const rows = Array.isArray(response?.[0]) ? response[0] : [];
-    const points = rows
-      .map((row) => ({
-        value: Number(row?.state),
-        timestamp: row?.last_changed || row?.last_updated || "",
+    return rows
+      .filter(row => row?.state != null && String(row.state).trim() !== "")
+      .map(row => ({
+        value: Number(row.state),
+        timestamp: row.last_changed || row.last_updated || "",
       }))
-      .filter((point) => Number.isFinite(point.value) && Number.isFinite(Date.parse(point.timestamp)));
-    if (points.length <= 300) return points;
-    const stride = Math.ceil(points.length / 300);
-    const sampled = points.filter((_point, index) => index % stride === 0);
-    if (sampled.at(-1)?.timestamp !== points.at(-1)?.timestamp) sampled.push(points.at(-1));
-    return sampled;
+      .filter(point => Number.isFinite(point.value)
+        && Date.parse(point.timestamp) >= Date.parse(startIso)
+        && Date.parse(point.timestamp) <= Date.parse(endIso));
   }
 }

@@ -283,6 +283,7 @@ class PlantRunOptionsFlowHandler(config_entries.OptionsFlow):
                 "conductivity_sensor": "conductivity",
                 "light_sensor": "light",
                 "energy_sensor": "energy",
+                "power_sensor": "power",
             }
 
             for field, metric in metrics_map.items():
@@ -321,6 +322,7 @@ class PlantRunOptionsFlowHandler(config_entries.OptionsFlow):
         schema_dict[vol.Optional("conductivity_sensor")] = sensor_selector
         schema_dict[vol.Optional("light_sensor")] = sensor_selector
         schema_dict[vol.Optional("energy_sensor")] = sensor_selector
+        schema_dict[vol.Optional("power_sensor")] = sensor_selector
 
         return self.async_show_form(
             step_id="create_run_details",
@@ -432,6 +434,7 @@ class PlantRunOptionsFlowHandler(config_entries.OptionsFlow):
             "conductivity": "Conductivity",
             "light": "Light",
             "energy": "Energy",
+            "power": "Power",
             "water": "Water",
             "camera": "Camera (currently unsupported in sensor-only model)",
         }

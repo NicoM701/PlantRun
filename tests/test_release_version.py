@@ -7,10 +7,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_PATH = ROOT / "custom_components" / "plantrun" / "manifest.json"
 WWW = ROOT / "custom_components" / "plantrun" / "www"
-PANEL_JS_FILES = (
-    WWW / "plantrun-panel.js",
-    WWW / "plantrun-panel-views.js",
-    WWW / "plantrun-panel-dialogs.js",
+PANEL_JS_FILES = tuple(
+    path for path in WWW.glob("plantrun-panel*.js")
+    if 'from "./plantrun-' in path.read_text(encoding="utf-8")
 )
 
 
@@ -29,7 +28,7 @@ class ReleaseVersionConsistencyTests(unittest.TestCase):
         for path in PANEL_JS_FILES:
             source = path.read_text(encoding="utf-8")
             self.assertTrue(
-                pattern.search(source),
+                pattern.search(source) and all(key == version for key in re.findall(r'\?v=([^"]+)', source)),
                 f"{path.name} must import sibling modules with ?v={version}",
             )
 

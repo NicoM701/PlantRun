@@ -1,2 +1,13 @@
 __pycache__/
 *.py[cod]
+
+# Local review material and live intake evidence stay on the workstation.
+/.playwright-cli/
+/output/
+/custom_components/plantrun/www/prototype/
+/custom_components/plantrun/www/assets/
+/custom_components/plantrun/www/worlds/poster*
+/custom_components/plantrun/www/worlds/pots.webp
+/custom_components/plantrun/www/worlds/sprites.webp
+/docs/screenshots/
+/docs/ACCEPTANCE_RUN_INTAKE.md

@@ -12,7 +12,7 @@ class PanelAutocompleteTest(unittest.TestCase):
         self.assertIn('data-action="preview-cultivar"', source)
         self.assertIn('data-action="apply-cultivar"', source)
         self.assertIn("Manuell fortfahren", source)
-        self.assertIn("Die Suche blockiert das Anlegen nie.", source)
+        self.assertIn("Ein Name oder Strain genügt.", source)
         self.assertIn('["strain", "breeder"].includes', source)
 
 

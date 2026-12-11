@@ -29,6 +29,8 @@ METRIC_METADATA: dict[str, dict[str, str]] = {
     "humidity": {"device_class": "humidity", "state_class": "measurement", "unit": "%"},
     "soil_moisture": {"device_class": "moisture", "state_class": "measurement", "unit": "%"},
     "light": {"state_class": "measurement"},
+    "power": {"device_class": "power", "state_class": "measurement"},
+    "conductivity": {"state_class": "measurement"},
     "energy": {"device_class": "energy", "state_class": "total_increasing", "unit": "kWh"},
     "water": {"state_class": "measurement"},
 }

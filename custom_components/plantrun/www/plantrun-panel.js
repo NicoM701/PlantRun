@@ -1,26 +1,24 @@
-import { PlantRunApi } from "./plantrun-panel-api.js?v=0.8.2";
-import { createPanelDialogMethods } from "./plantrun-panel-dialogs.js?v=0.8.2";
+import { setupActions } from "./plantrun-panel-setup.js?v=0.9.0";
+import { panelActions, preference, remember, themeFor } from "./plantrun-panel-actions.js?v=0.9.0";
+import { looks } from "./plantrun-panel-daily.js?v=0.9.0";
+import { PlantRunApi } from "./plantrun-panel-api.js?v=0.9.0";
+import { createPanelDialogMethods } from "./plantrun-panel-dialogs.js?v=0.9.0";
 import {
-  bindingForMetric,
+  bindingPeriods, escapeHtml, localDay, stageLabel, METRICS, sensorProblem, milestones,
   bindingsFor,
-  currentStage,
   dateTimeLocal,
   entityIdFor,
   isArchived,
   normalizeState,
-  plantName,
-  runEnd,
   runName,
-  runStart,
-  stagePlan,
   toIso,
-} from "./plantrun-panel-domain.js?v=0.8.2";
-import { panelStyles } from "./plantrun-panel-styles.js?v=0.8.2";
-import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
+} from "./plantrun-panel-domain.js?v=0.9.0";
+import { panelStyles } from "./plantrun-panel-styles.js?v=0.9.0";
+import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
 
 (() => {
   const TAG = "plantrun-dashboard-panel";
-  const THEME_KEY = "plantrun.theme.v3";
+  const THEME_KEY = "theme.v3";
   const MODULE_CACHE_KEY = new URL(import.meta.url).searchParams.get("v") || "";
   customElements.get("ha-panel-lovelace");
   if (customElements.get(TAG)) return;
@@ -31,13 +29,26 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
       this.attachShadow({ mode: "open" });
       this._hass = null;
       this._api = new PlantRunApi();
+      this._photoCache = new Map();
+      this._photoObserver = new IntersectionObserver(items => {
+        for (const {target, isIntersecting} of items) {
+          if (!isIntersecting) continue;
+          this._photoObserver.unobserve(target);
+          this._showPhoto(target);
+        }
+      });
       this._state = normalizeState({});
       this._loading = true;
       this._busy = false;
       this._loaded = false;
       this._error = "";
       this._toast = "";
-      this._theme = localStorage.getItem(THEME_KEY) === "light" ? "light" : "dark";
+      this._sound = preference("sound") === "true";
+      this._look = looks.find(([key]) => key === preference("look"))?.[0] || "pixel";
+      this._journalDay = "";
+      this._roundDay = "";
+      this._openEntry = "";
+      this._theme = themeFor(this._look);
       this._screen = "overview";
       this._selectedRunId = "";
       this._selectedMetric = "soil_moisture";
@@ -75,17 +86,22 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
     }
 
     set hass(value) {
+      const previous = this._hass;
       this._hass = value;
       this._api.setHass(value);
       if (!this._loaded) {
         this._loaded = true;
         this._loadState();
-      } else if (this.isConnected) {
-        this.render();
+      } else if (this.isConnected && (!this.shadowRoot.querySelector('[role="dialog"]') || (this._setupOpen && this._setupTab === "meters"))) {
+        const bindings = [...this._state.tents, ...this._state.runs].flatMap(owner => owner.bindings);
+        if (bindings.some(b => previous?.states?.[entityIdFor(b)] !== value?.states?.[entityIdFor(b)])) this.render();
       }
     }
 
     connectedCallback() {
+      this._minute = window.setInterval(() => {
+        if (this.isConnected && !this.shadowRoot.querySelector('[role="dialog"]') && this._screen === "overview") this.render();
+      }, 60000);
       this.shadowRoot.addEventListener("click", this._boundClick);
       this.shadowRoot.addEventListener("input", this._boundInput);
       this.shadowRoot.addEventListener("change", this._boundChange);
@@ -96,6 +112,14 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
     }
 
     disconnectedCallback() {
+      this._photoObserver.disconnect();
+      this._photoCache.clear();
+      window.clearInterval(this._minute);
+      window.clearTimeout(this._toastTimer);
+      this._toast = "";
+      this._undo = null;
+      this._audio?.close().catch(() => {});
+      this._audio = null;
       this.shadowRoot.removeEventListener("click", this._boundClick);
       this.shadowRoot.removeEventListener("input", this._boundInput);
       this.shadowRoot.removeEventListener("change", this._boundChange);
@@ -124,7 +148,7 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
     }
 
     _blankJournalDraft(runId = "") {
-      return { entry_id: "", run_id: runId, entry_type: "free_text", text: "", occurred_at: dateTimeLocal(), details: {}, sensor_snapshot: {}, attachments: [] };
+      return { entry_id: "", run_id: runId, entry_type: "free_text", text: "", occurred_at: dateTimeLocal(), follow_up: "", details: {}, sensor_snapshot: {}, attachments: [] };
     }
 
     _blankBindingDraft(runId = "") {
@@ -199,6 +223,12 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
       this.render();
       try {
         this._applyState(await this._api.getState());
+        const url = new URL(window.location.href);
+        if (url.searchParams.get("round") === "1") {
+          this._handleDailyAction({action:"start-round"});
+          url.searchParams.delete("round");
+          window.history.replaceState(window.history.state,"",url);
+        }
       } catch (error) {
         this._error = error?.message || "Home Assistant hat keinen PlantRun-Zustand geliefert.";
       } finally {
@@ -216,17 +246,24 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
 
     async _command(command, payload, successMessage = "Gespeichert") {
       if (this._busy) return null;
+      this._prepareSound();
+      clearTimeout(this._toastTimer);
+      this._undo = null;
+      this._toast = "";
       this._busy = true;
       this._dialogError = "";
       this.render();
       try {
+        const runId = payload.run_id || payload.run_ids?.[0];
+        const before = this._state.runs.find(r => r.id === runId);
         const response = await this._api.command(command, payload);
         this._applyState(response);
-        this._toast = successMessage;
-        window.setTimeout(() => {
-          this._toast = "";
-          if (this.isConnected) this.render();
-        }, 2800);
+        const after = this._state.runs.find(r => r.id === runId);
+        const previousGoals = before && milestones(before).goals;
+        const earned = previousGoals && after ? milestones(after).goals.find((goal,i) =>
+          goal.earned && !previousGoals[i].earned) : null;
+        this._toast = earned ? `${successMessage} · Abzeichen „${earned.title}“` : successMessage;
+        try { this._chime(); } catch { /* Saving already succeeded. */ }
         return response;
       } catch (error) {
         const message = error?.message || "PlantRun konnte die Änderung nicht speichern.";
@@ -235,6 +272,11 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
         return null;
       } finally {
         this._busy = false;
+        this._toastTimer = window.setTimeout(() => {
+          this._toast = "";
+          this._undo = null;
+          this.shadowRoot.querySelector(".toast")?.remove();
+        }, command === "quick_journal_entry" ? 8500 : 3600);
         this.render();
       }
     }
@@ -244,45 +286,31 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
       const state = this._hass?.states?.[entityId];
       if (!state || ["unknown", "unavailable"].includes(state.state)) return { value: "Nicht verfügbar", raw: NaN, status: "Sensor nicht verfügbar" };
       const unit = state.attributes?.unit_of_measurement || "";
-      return { value: `${state.state}${unit ? ` ${unit}` : ""}`, raw: state.state, status: "Aktuell" };
+      const number = Number(state.state);
+      const display = Number.isFinite(number) ? number.toLocaleString("de-DE", {maximumFractionDigits: 3}) : state.state;
+      return { value: `${display}${unit ? ` ${unit}` : ""}`, raw: state.state, status: "Aktuell" };
     }
 
     _sensorOptions(metric, selected = "") {
-      const hints = {
-        soil_moisture: ["moisture", "%", "soil"],
-        temperature: ["temperature", "°c", "temp"],
-        humidity: ["humidity", "%"],
-        light: ["illuminance", "lx", "light"],
-        energy: ["energy", "kwh", "wh"],
-      }[metric] || [];
       return Object.entries(this._hass?.states || {})
-        .filter(([entityId, state]) => {
-          if (!entityId.startsWith("sensor.")) return false;
-          if (entityId === selected) return true;
-          const attrs = state?.attributes || {};
-          const haystack = `${entityId} ${attrs.friendly_name || ""} ${attrs.device_class || ""} ${attrs.unit_of_measurement || ""}`.toLowerCase();
-          return hints.some((hint) => haystack.includes(hint));
-        })
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([entityId, state]) => `<option value="${this._escape(entityId)}" ${entityId === selected ? "selected" : ""}>${this._escape(state.attributes?.friendly_name || entityId)}</option>`)
-        .join("");
+        .filter(([id,state]) => id === selected || !sensorProblem(metric,id,state))
+        .sort(([a],[b]) => a.localeCompare(b))
+        .map(([id,state]) => {
+          const label = state.attributes?.friendly_name || id;
+          const live = this._entityDisplay(id).value;
+          return `<option value="${this._escape(id)}" ${id === selected ? "selected" : ""}>${this._escape(label)} · ${this._escape(live)}</option>`;
+        }).join("");
     }
 
     _escape(value) {
-      const span = document.createElement("span");
-      span.textContent = String(value ?? "");
-      return span.innerHTML;
-    }
-
-    _entryTypeLabel(value) {
-      const normalized = String(value || "").toLowerCase();
-      return normalized === "water" ? "Gießen" : normalized === "stage_change" ? "Phase geändert" : normalized === "inspect" ? "Prüfung" : normalized === "harvest" ? "Ernte" : normalized === "planting" ? "Einpflanzen" : normalized === "lighting" ? "Licht" : "Freitext";
+      return escapeHtml(value);
     }
 
     async _loadMetricHistory() {
       const run = this._selectedRun();
       if (!run) return;
-      const binding = bindingForMetric(run, this._activeTent(), this._selectedMetric);
+      const periods = bindingPeriods(run, this._activeTent(), this._selectedMetric);
+      const binding = periods[this._period || 0];
       const entityId = entityIdFor(binding);
       const nonce = ++this._historyNonce;
       this._historyPoints = [];
@@ -294,7 +322,7 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
       this._historyLoading = true;
       this.render();
       try {
-        const points = await this._api.getRecorderHistory(entityId, binding?.started_at || runStart(run), binding?.ended_at || runEnd(run));
+        const points = await this._api.getRecorderHistory(entityId, binding.from, binding.until);
         if (nonce !== this._historyNonce) return;
         this._historyPoints = points;
       } catch (error) {
@@ -309,10 +337,11 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
       }
     }
 
-    _openCreate() {
+    _openCreate(draft = this._blankCreateDraft()) {
+      this._roundDay = "";
       this._createOpen = true;
       this._createStep = 1;
-      this._createDraft = this._blankCreateDraft();
+      this._createDraft = draft;
       this._cultivarResults = [];
       this._cultivarPreview = null;
       this._dialogError = "";
@@ -322,16 +351,29 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
 
     _openJournalEditor(runId, entry = null) {
       const fallbackRunId = runId || this._selectedRunId || this._state.runs.find((run) => !isArchived(run))?.id || this._state.runs[0]?.id || "";
+      this._toast = "";
+      this._undo = null;
+      this._dialogError = "";
       this._journalDraft = entry ? {
+        follow_up: entry.details?.follow_up_at ? dateTimeLocal(entry.details.follow_up_at) : "",
+        linkedIds: entry.run_ids || [],
+        originalTime: entry.occurred_at,
         entry_id: entry.id,
         run_id: fallbackRunId,
-        entry_type: entry.entry_type || "free_text",
+        entry_type: entry.entry_type?.toLowerCase() || "free_text",
         text: entry.text || "",
         occurred_at: dateTimeLocal(entry.occurred_at || entry.created_at),
         details: entry.details || {},
+        amount_ml: entry.details?.amount_ml ?? "",
         sensor_snapshot: entry.sensor_snapshot || {},
         attachments: Array.isArray(entry.attachments) ? entry.attachments.map((attachment) => ({ ...attachment })) : [],
       } : this._blankJournalDraft(fallbackRunId);
+      if (!entry && this._screen === "journal" && this._journalDay && this._journalDay !== localDay()) {
+        this._journalDraft.occurred_at = this._journalDay + dateTimeLocal().slice(10);
+      }
+      if (!entry && this._screen === "journal" && ["inspect","water"].includes(this._journalTypeFilter)) {
+        this._journalDraft.entry_type = this._journalTypeFilter;
+      }
       this._journalEditorOpen = true;
       this.render();
       window.requestAnimationFrame(() => this.shadowRoot.querySelector("[data-journal-field=\"text\"]")?.focus());
@@ -345,6 +387,16 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
     }
 
     _closeDialogs() {
+      if (this._busy || this._journalFileBusy) return;
+      this._setupOpen = false;
+      this._doorRequest = null;
+      this._albumOpen = false;
+      this._looksOpen = false;
+      this._plan = null;
+      this._plantDraft = null;
+      this._searchNonce++;
+      this._cultivarSearching = false;
+      clearTimeout(this._searchTimer);
       this._createOpen = false;
       this._journalEditorOpen = false;
       this._stageDraft = null;
@@ -361,21 +413,50 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
       const action = event.target.closest("[data-action]");
       if (!action || !this.shadowRoot.contains(action)) return;
       event.preventDefault();
+      if (this._busy) return;
       const name = action.dataset.action;
-      if (name === "navigate") {
+      if (name === "open-setup" || name === "open-reminders") {
+        this._openSetup();
+        if (name === "open-reminders") this._setupPage("door");
+      } else if (name === "setup-tab") {
+        this._setupPage(action.dataset.tab);
+      } else if (name === "reset-limit") {
+        this._resetLimit(action.dataset.bindingId);
+      } else if (name === "save-limits") {
+        this._saveLimits();
+      } else if (name === "save-rule") {
+        this._saveRule();
+      } else if (name === "manage-sources") {
+        this._setupOpen = false;
+        this._doorRequest = null;
+        this._bindingDraft = this._blankBindingDraft(action.dataset.runId);
+        this._bindingDraft.owner_type = action.dataset.entryType;
+        if (action.dataset.entryType === "tent") this._bindingDraft.metric_type = "temperature";
+        this._bindingEditorOpen = true;
+        this._dialogError = "";
+        this.render();
+      } else if (name === "navigate") {
         this._screen = action.dataset.screen || "overview";
+        this._roundDay = "";
+        this._openEntry = "";
+        if (this._screen === "journal") {
+          this._journalDay = this._journalTypeFilter = this._journalPlantFilter = "";
+        }
         this.render();
       } else if (name === "open-run") {
+        this._albumOpen = false;
+        this._roundDay = "";
         this._selectedRunId = action.dataset.runId;
         this._screen = "run";
-        this._selectedMetric = "soil_moisture";
+        this._period = 0;
+        this._selectedMetric = METRICS.find(metric => bindingPeriods(this._selectedRun(), this._activeTent(), metric.key).length)?.key || "soil_moisture";
         this.render();
         this._loadMetricHistory();
       } else if (name === "reload") {
         this._loadState();
       } else if (name === "toggle-theme") {
         this._theme = this._theme === "dark" ? "light" : "dark";
-        localStorage.setItem(THEME_KEY, this._theme);
+        remember(THEME_KEY + "." + this._look, this._theme);
         this.render();
       } else if (name === "open-create") {
         this._openCreate();
@@ -431,10 +512,13 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
       } else if (name === "confirm-delete-journal-entry") {
         this._deleteJournalEntry();
       } else if (name === "select-metric") {
+        this._period = 0;
         this._selectedMetric = action.dataset.metric;
         this._loadMetricHistory();
       } else if (name === "select-stage") {
-        this._stageDraft = { run_id: this._selectedRunId, stage: action.dataset.stage, occurred_at: dateTimeLocal() };
+        this._albumOpen = false;
+        this._dialogError = "";
+        this._stageDraft = { run_id: this._selectedRunId, stage: action.dataset.stage, occurred_at: dateTimeLocal(this._selectedRun().ended_at || new Date()) };
         this.render();
       } else if (name === "confirm-stage-change") {
         this._changeStage();
@@ -445,28 +529,44 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
       } else if (name === "clear-binding") {
         this._clearBinding(action);
       } else if (name === "request-archive") {
-        this._archiveRunId = action.dataset.runId;
-        this.render();
+        this._openOutcome(action.dataset.runId);
       } else if (name === "confirm-archive") {
-        this._archiveRun();
+        this._saveOutcome();
       } else if (name === "request-delete-run") {
         this._deleteRunId = action.dataset.runId;
         this._deleteConfirmation = "";
         this.render();
       } else if (name === "confirm-delete-run") {
         this._deleteRun();
-      }
+      } else this._handleDailyAction(action.dataset);
     }
 
     _handleInput(event) {
       const target = event.target;
-      if (target.dataset.createField) {
+      if (target.dataset.bound) {
+        const draft = this._limits[target.dataset.bindingId];
+        draft[target.dataset.bound] = target.value;
+        draft.dirty = true;
+        draft.reset = false;
+      } else if (target.dataset.rule && this._doorDraft) {
+        this._doorDraft[target.dataset.rule] = target.type === "checkbox" ? target.checked :
+          target.type === "number" ? (target.value === "" ? null : Number(target.value)) : target.value;
+      } else if (target.dataset.plantField) {
+        this._plantDraft[target.dataset.plantField] = target.value;
+      } else if (target.dataset.outcome) {
+        this._outcome[target.dataset.outcome] = target.value;
+      } else if (target.hasAttribute("data-new-stage")) {
+        this._newStage = target.value;
+      } else if (target.dataset.createField) {
         this._createDraft[target.dataset.createField] = target.value;
-        if (target.dataset.createField === "initial_stage" && !this._createDraft.stage_plan.includes(target.value)) {
-          this._createDraft.stage_plan.push(target.value);
+        if (target.dataset.createField === "initial_stage") {
+          if (!this._createDraft.stage_plan.includes(target.value)) this._createDraft.stage_plan.push(target.value);
           this.render();
         }
         if (["strain", "breeder"].includes(target.dataset.createField)) {
+          if (this._createDraft.selected_cultivar || this._createDraft.copiedDuration) {
+            this._createDraft.duration = this._blankCreateDraft().duration;
+          }
           this._createDraft.selected_cultivar = null;
           this._cultivarPreview = null;
           this._scheduleCultivarSearch();
@@ -491,7 +591,16 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
 
     _handleChange(event) {
       const target = event.target;
-      if (target.dataset.createStage) {
+      if (target.dataset.rule === "enabled") {
+        this.render();
+      } else if (target.hasAttribute("data-period")) {
+        this._period = Number(target.value);
+        this._loadMetricHistory();
+      } else if (["run_id","entry_type"].includes(target.dataset.journalField)) {
+        this._journalDraft[target.dataset.journalField] = target.value;
+        if (target.dataset.journalField === "run_id") this._journalDraft.amount_ml = "";
+        this.render();
+      } else if (target.dataset.createStage) {
         const stage = target.dataset.createStage;
         if (stage === this._createDraft.initial_stage && !target.checked) {
           target.checked = true;
@@ -527,7 +636,15 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
     }
 
     _handleKeydown(event) {
-      if (event.key === "Escape" && (this._createOpen || this._journalEditorOpen || this._stageDraft || this._bindingEditorOpen || this._deleteRunId)) {
+      const dialog = this.shadowRoot.querySelector('[role="dialog"]');
+      if (event.key === "Tab" && dialog) {
+        const items = [...dialog.querySelectorAll("button,input,textarea,select,summary")].filter(el => !el.disabled && el.getClientRects().length);
+        if (event.target === (event.shiftKey ? items[0] : items.at(-1))) {
+          event.preventDefault();
+          (event.shiftKey ? items.at(-1) : items[0])?.focus();
+        }
+      }
+      if (event.key === "Escape" && dialog) {
         event.preventDefault();
         this._closeDialogs();
       }
@@ -538,10 +655,34 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
     }
 
     _advanceCreate() {
+      if (this._createStep === 1) {
+        const draft = this._createDraft;
+        draft.plant_name = draft.plant_name.trim() || draft.strain.trim() || draft.nickname.trim();
+        if (!draft.planted_at) {
+          this._dialogError = "Wähle einen Pflanzzeitpunkt.";
+          this.render();
+          return;
+        }
+      }
       if (this._createStep === 1 && !this._createDraft.plant_name.trim()) {
         this._dialogError = "Gib der Pflanze einen Namen.";
         this.render();
         return;
+      }
+      if (this._createStep === 2) {
+        const { duration, strain } = this._createDraft;
+        const problem = this._createDraft.bindings.map(binding => this._sourceError(binding)).find(Boolean);
+        if (problem) {
+          this._dialogError = problem;
+          this.render();
+          return;
+        }
+        if (Object.values(duration).some(Boolean) && (!Object.values(duration).every(value => String(value).trim())
+            || !strain.trim() || Number(duration.min_days) <= 0 || Number(duration.min_days) > Number(duration.max_days))) {
+          this._dialogError = "Ergänze Strain und Zeitangaben vollständig oder entferne die Zeitangaben.";
+          this.render();
+          return;
+        }
       }
       if (this._createStep === 2 && !this._createDraft.stage_plan.length) {
         this._dialogError = "Wähle mindestens eine Phase.";
@@ -550,15 +691,29 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
       }
       this._dialogError = "";
       this._createStep = Math.min(3, this._createStep + 1);
+      if (this._createStep === 3) {
+        const draft = this._createDraft;
+        const name = draft.nickname.trim() || draft.plant_name.trim();
+        const names = new Set(this._state.runs.map(run => run.name.toLowerCase()));
+        if (names.has(name.toLowerCase())) {
+          let n = 2;
+          while (names.has(`${name} (${n})`.toLowerCase())) n++;
+          draft.nickname = `${name} (${n})`;
+        }
+      }
       this.render();
     }
 
     _scheduleCultivarSearch() {
       window.clearTimeout(this._searchTimer);
+      this._searchNonce++;
+      this._cultivarSearching = false;
+      this._cultivarResults = [];
       const query = this._createDraft.strain.trim();
       const breeder = this._createDraft.breeder.trim();
       if (query.length < 2 || breeder.length < 2) {
         this._cultivarResults = [];
+        if (this.shadowRoot.querySelector(".cultivar-search-results,.cultivar-preview,.search-state")) this.render();
         return;
       }
       this._searchTimer = window.setTimeout(() => this._searchCultivar(), 320);
@@ -599,24 +754,28 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
       this._createDraft.breeder = item.breeder || this._createDraft.breeder;
       const duration = item.duration || {};
       this._createDraft.duration = {
-        min_days: duration.min_days ?? item.min_days ?? "",
-        max_days: duration.max_days ?? item.max_days ?? "",
+        min_days: duration.min_days ?? duration.minimum_days ?? item.min_days ?? "",
+        max_days: duration.max_days ?? duration.maximum_days ?? item.max_days ?? "",
         meaning: duration.meaning || item.meaning || "",
         start_event: duration.start_event || item.start_event || "",
         source: duration.source || item.detail_url || item.source || "SeedFinder",
-        original_text: duration.original_text || item.original_text || item.original_wording || "",
+        original_text: duration.original_text || duration.original_wording || item.original_text || item.original_wording || "",
       };
+      if (!Object.values(this._createDraft.duration).every(Boolean)) {
+        this._createDraft.duration = this._blankCreateDraft().duration;
+      }
       this.render();
     }
 
     async _submitCreate() {
       const draft = this._createDraft;
       const tent = this._activeTent();
-      const previousIds = new Set(this._state.runs.map((run) => run.id));
+      const name = draft.nickname.trim() || draft.plant_name.trim();
+
       const response = await this._command("create_run", {
         tent_id: tent?.id || null,
         tent_name: tent?.name || "Growzelt",
-        run_name: draft.nickname || draft.plant_name,
+        run_name: name,
         friendly_name: draft.nickname || draft.plant_name,
         plant_name: draft.plant_name.trim(),
         nickname: draft.nickname.trim() || null,
@@ -640,8 +799,12 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
         cultivar: draft.selected_cultivar,
       }, "Pflanze und Lauf wurden angelegt");
       if (!response) return;
-      const created = this._state.runs.find((run) => !previousIds.has(run.id));
-      if (created) this._selectedRunId = created.id;
+      const created = this._state.runs.find((run) => run.name === name);
+      if (created) {
+        this._selectedRunId = created.id;
+        this._period = 0;
+        this._selectedMetric = METRICS.find(metric => bindingPeriods(created, this._activeTent(), metric.key).length)?.key || "soil_moisture";
+      }
       this._createOpen = false;
       this._screen = created ? "run" : "overview";
       this.render();
@@ -649,23 +812,46 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
     }
 
     async _saveJournalEntry() {
-      if (this._journalFileBusy) return;
+      if (this._journalFileBusy || this._busy) return;
       const draft = this._journalDraft;
-      if (!draft.run_id || !draft.text.trim()) {
+      const text = draft.text.trim() || ({water:"Gegossen",inspect:"Geprüft"})[draft.entry_type] || (draft.attachments.length ? "Foto" : "");
+      if (!draft.occurred_at) {
+        this._dialogError = "Wähle den Zeitpunkt des Eintrags.";
+        this.render();
+        return;
+      }
+      if (!draft.run_id || !text) {
         this._dialogError = "Wähle eine Pflanze und beschreibe kurz, was passiert ist.";
         this.render();
         return;
       }
       const run = this._state.runs.find((item) => item.id === draft.run_id);
+      const details = {...draft.details};
+      if (draft.entry_type === "water" && draft.amount_ml) {
+        const amount = Number(draft.amount_ml);
+        if (!Number.isFinite(amount) || amount <= 0) {
+          this._dialogError = "Gib eine positive Menge ein oder lass sie offen.";
+          this.render();
+          return;
+        }
+        details.amount_ml = amount;
+      } else if (draft.entry_type === "water" || draft.amount_ml !== "") {
+        delete details.amount_ml;
+      }
+      if (draft.follow_up !== (details.follow_up_at ? dateTimeLocal(details.follow_up_at) : "")) {
+        delete details.follow_up_done_at;
+        if (draft.follow_up) details.follow_up_at = toIso(draft.follow_up);
+        else delete details.follow_up_at;
+      }
       const command = draft.entry_id ? "update_journal_entry" : "create_journal_entry";
       const response = await this._command(command, {
         ...(draft.entry_id ? { entry_id: draft.entry_id } : {}),
-        run_ids: [draft.run_id],
+        run_ids: draft.linkedIds?.length > 1 ? draft.linkedIds : [draft.run_id],
         tent_id: run?.tent_id || this._activeTent()?.id || null,
         entry_type: draft.entry_type,
-        text: draft.text.trim(),
-        occurred_at: toIso(draft.occurred_at),
-        details: draft.details || {},
+        text,
+        occurred_at: draft.originalTime && dateTimeLocal(draft.originalTime) === draft.occurred_at ? draft.originalTime : toIso(draft.occurred_at),
+        details,
         sensor_snapshot: draft.entry_id ? draft.sensor_snapshot : this._sensorSnapshot(run),
         attachments: (draft.attachments || []).map(({ preview, data, ...attachment }) => ({
           ...attachment,
@@ -674,7 +860,14 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
       }, draft.entry_id ? "Eintrag aktualisiert" : "Eintrag gespeichert");
       if (!response) return;
       this._journalEditorOpen = false;
-      this._screen = "journal";
+      if (!draft.entry_id && this._screen === "overview") this._advanceRound(draft.run_id);
+      if (this._screen === "journal") {
+        this._openEntry = draft.entry_id || "";
+        this._journalDay = "";
+        if (this._journalPlantFilter) this._journalPlantFilter = draft.run_id;
+        if (this._journalTypeFilter && !(this._journalTypeFilter === "photos" && draft.attachments.length)
+            && !(this._journalTypeFilter === "planned" && details.follow_up_at)) this._journalTypeFilter = draft.entry_type;
+      }
       this.render();
     }
 
@@ -689,6 +882,10 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
             throw new Error("Bitte nur Bilddateien auswählen.");
           }
           const image = await this._readJournalFile(file);
+          const total = this._journalDraft.attachments.reduce((sum,item) => sum + (item.data?.length || 0), image.data.length);
+          if (total > 3200000 || this._journalDraft.attachments.length >= 20) {
+            throw new Error("Weitere Fotos passen nicht in diesen Eintrag. Speichere zuerst die vorbereiteten Fotos.");
+          }
           this._journalDraft.attachments.push({
             ...image,
             captured_at: toIso(this._journalDraft.occurred_at),
@@ -761,13 +958,15 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
     }
 
     _sensorSnapshot(run) {
+      if (!run || isArchived(run)) return {};
       const capturedAt = new Date().toISOString();
       return bindingsFor(run, this._activeTent())
-        .filter((binding) => !binding?.ended_at)
+        .filter(binding => !binding.ended_at && (!binding.started_at || Date.parse(binding.started_at) <= Date.now()))
         .reduce((snapshot, binding) => {
           const entityId = entityIdFor(binding);
           const state = this._hass?.states?.[entityId];
           if (!entityId || !state || ["unknown", "unavailable"].includes(state.state)) return snapshot;
+          if (METRICS.some(m=>m.key===binding.metric_type) && sensorProblem(binding.metric_type,entityId,state)) return snapshot;
           const unit = state.attributes?.unit_of_measurement || "";
           snapshot[entityId] = `${state.state}${unit ? ` ${unit}` : ""}`;
           snapshot.captured_at = capturedAt;
@@ -779,12 +978,19 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
       const draft = this._bindingDraft;
       const run = this._state.runs.find((item) => item.id === draft.run_id);
       const tent = this._activeTent();
-      if (!run || !draft.entity_id) {
+      if (!(draft.owner_type === "tent" ? tent : run) || !draft.entity_id) {
         this._dialogError = "Wähle einen Home-Assistant-Sensor.";
         this.render();
         return;
       }
+      const problem = this._sourceError(draft);
+      if (problem) {
+        this._dialogError = problem;
+        this.render();
+        return;
+      }
       const ownerId = draft.owner_type === "tent" ? tent?.id : run.id;
+      this._period = 0;
       const response = await this._command("set_binding", {
         owner_type: draft.owner_type,
         owner_id: ownerId,
@@ -795,7 +1001,7 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
       if (!response) return;
       this._bindingEditorOpen = false;
       this.render();
-      this._loadMetricHistory();
+      if (this._screen === "run") this._loadMetricHistory();
     }
 
     async _clearBinding(action) {
@@ -803,6 +1009,7 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
       const tent = this._activeTent();
       const ownerType = action.dataset.ownerType;
       const ownerId = ownerType === "tent" ? tent?.id : run?.id;
+      this._period = 0;
       const response = await this._command("clear_binding", {
         owner_type: ownerType,
         owner_id: ownerId,
@@ -812,7 +1019,7 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
       if (!response) return;
       this._bindingEditorOpen = false;
       this.render();
-      this._loadMetricHistory();
+      if (this._screen === "run") this._loadMetricHistory();
     }
 
     async _deleteJournalEntry() {
@@ -827,23 +1034,23 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
     async _changeStage() {
       const draft = this._stageDraft;
       if (!draft) return;
+      if (!draft.occurred_at) {
+        this._dialogError = "Wähle einen Wechselzeitpunkt.";
+        this.render();
+        return;
+      }
       const response = await this._command("change_stage", {
         run_id: draft.run_id,
         target_stage: draft.stage,
         occurred_at: toIso(draft.occurred_at),
-      }, `Phase zu ${draft.stage} geändert`);
+      }, `Phase zu ${stageLabel(draft.stage)} geändert`);
       if (!response) return;
       this._stageDraft = null;
       this.render();
-    }
-
-    async _archiveRun() {
-      const runId = this._archiveRunId;
-      const response = await this._command("archive_run", { run_id: runId, occurred_at: new Date().toISOString() }, "Lauf archiviert");
-      if (!response) return;
-      this._archiveRunId = "";
-      this._screen = "archive";
-      this.render();
+      const sprite = this.shadowRoot.querySelector('.actor[aria-pressed=true] .buddy, .stage-target.current .buddy');
+      if (sprite && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        sprite.animate([{opacity:.25,translate:"0 6px"},{opacity:1,translate:"0 -6px"},{translate:"0 0"}],{duration:420});
+      }
     }
 
     async _deleteRun() {
@@ -861,13 +1068,90 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.8.2";
       this.render();
     }
 
+    async _showPhoto(img) {
+      const url = img.dataset.photoUrl;
+      if (!this._photoCache.has(url)) {
+        if (this._photoCache.size >= 8) this._photoCache.delete(this._photoCache.keys().next().value);
+        this._photoCache.set(url,this._api.photo(url));
+      }
+      try {
+        const {data} = await this._photoCache.get(url);
+        if (img.isConnected) img.src = data;
+      } catch {
+        this._photoCache.delete(url);
+        img.alt = "Foto nicht verfügbar";
+      }
+    }
+
     render() {
-      this.shadowRoot.innerHTML = `<style>${panelStyles}</style>${this._renderShell()}`;
+      const root = this.shadowRoot;
+      const scrollables = "main,.modal,.drawer-body,.photos>div,.selector,.filmstrip";
+      const positions = [...root.querySelectorAll(scrollables)].map(el => [el.scrollTop, el.scrollLeft]);
+      const open = [...root.querySelectorAll("details")].map(el => el.open);
+      const oldDialog = root.querySelector('[role="dialog"]');
+      const active = root.activeElement;
+      const attrs = active && [...active.attributes].filter(attr => attr.name.startsWith("data-"));
+      const selector = attrs?.map(attr => `[${attr.name}="${CSS.escape(attr.value)}"]`).join("");
+      const start = active?.selectionStart;
+      const end = active?.selectionEnd;
+      const sameScreen = this._renderedScreen === this._screen;
+      const sameStep = this._renderedStep === this._createStep;
+      this._renderedStep = this._createStep;
+      this._renderedScreen = this._screen;
+      root.innerHTML = `<style>${panelStyles}</style>${this._renderShell()}`;
+      this._photoObserver.disconnect();
+      root.querySelectorAll("img[data-photo-url]").forEach(img=>this._photoObserver.observe(img));
+      const dialog = root.querySelector('[role="dialog"]');
+      const dialogName = el => el?.getAttribute("aria-label") || el?.getAttribute("aria-labelledby");
+      const sameDialog = dialogName(oldDialog) === dialogName(dialog);
+      if (dialog) {
+        for (const el of root.querySelectorAll(".page-frame,.mobile-nav,.toast")) el.inert = true;
+        if (this._busy) dialog.inert = true;
+      }
+      if (sameScreen) {
+        if (sameStep && sameDialog) root.querySelectorAll("details").forEach((el,i) => el.open = !!open[i]);
+        root.querySelectorAll(scrollables).forEach((el,i) => {
+          if (positions[i] && ((sameStep && sameDialog) || i === 0)) [el.scrollTop, el.scrollLeft] = positions[i];
+        });
+      }
+      if (this._screen === "overview") {
+        const selected = root.querySelector(".selector [aria-pressed=true]");
+        if (selected) {
+          const strip = selected.parentElement;
+          const offset = selected.getBoundingClientRect().left - strip.getBoundingClientRect().left;
+          if (offset < 0 || offset + selected.offsetWidth > strip.clientWidth) {
+            strip.scrollLeft += offset + (selected.offsetWidth - strip.clientWidth) / 2;
+          }
+        }
+        const toast = root.querySelector(".toast");
+        const controls = root.querySelector(".stamps");
+        if (toast && controls) {
+          const box = controls.getBoundingClientRect();
+          const notice = toast.getBoundingClientRect();
+          if (notice.top < box.bottom && notice.bottom > box.top && notice.right > box.left && notice.left < box.right) {
+            toast.classList.add("over-controls");
+          }
+        }
+      }
+      if (dialog && !oldDialog) this._returnFocus = selector;
+      const match = sameScreen && (oldDialog && !dialog ? this._returnFocus : selector);
+      let target = match ? (dialog || root).querySelector(match) : null;
+      if (dialog && (!sameDialog || !target || target.disabled)) {
+        target = dialog.querySelector("button:not(:disabled)");
+      }
+      if (target && !target.disabled) {
+        target.focus({preventScroll:true});
+        if (start != null && target.tagName === active.tagName && target.selectionStart != null) {
+          target.setSelectionRange(start, end);
+        }
+      }
     }
   }
 
   Object.assign(
     PlantRunDashboardPanel.prototype,
+    setupActions,
+    panelActions,
     createPanelViewMethods(),
     createPanelDialogMethods(),
   );

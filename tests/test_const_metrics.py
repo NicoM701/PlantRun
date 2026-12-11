@@ -28,6 +28,7 @@ class TestConstMetrics(unittest.TestCase):
             "conductivity",
             "light",
             "energy",
+            "power",
             "water",
             "camera",
         }

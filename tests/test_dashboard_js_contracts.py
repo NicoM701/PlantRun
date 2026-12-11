@@ -12,13 +12,14 @@ PANEL_API_JS = WWW / "plantrun-panel-api.js"
 PANEL_DIALOGS_JS = WWW / "plantrun-panel-dialogs.js"
 PANEL_DOMAIN_JS = WWW / "plantrun-panel-domain.js"
 PANEL_STYLES_JS = WWW / "plantrun-panel-styles.js"
+DESIGN_TOKENS_JS = WWW / "plantrun-design-tokens.js"
 PANEL_VIEWS_JS = WWW / "plantrun-panel-views.js"
 
 
 def panel_source() -> str:
     return "\n".join(
         path.read_text(encoding="utf-8")
-        for path in (PANEL_ENTRY_JS, PANEL_API_JS, PANEL_DIALOGS_JS, PANEL_DOMAIN_JS, PANEL_STYLES_JS, PANEL_VIEWS_JS)
+        for path in sorted(WWW.glob("plantrun-panel*.js"))
     )
 
 
@@ -73,11 +74,18 @@ class DashboardJsContractsTests(unittest.TestCase):
         self.assertIn('owner === "run" ? "plant"', source)
 
     def test_overview_is_tent_first_and_plant_dominant(self):
-        source = PANEL_VIEWS_JS.read_text(encoding="utf-8")
+        source = panel_source()
         self.assertIn('class="tent-overview"', source)
         self.assertIn('class="plant-gallery"', source)
+        self.assertIn('class="phase-now"', source)
+        self.assertIn('class="climate"', source)
+        self.assertIn('data-action="quick"', source)
+        self.assertNotIn("fallbackSub", source)
+        self.assertNotIn("progress-ring", source)
         self.assertIn('data-action="open-run"', source)
-        self.assertIn("Nächste Schätzung", source)
+        self.assertIn('data-action="toggle-theme"', source)
+        self.assertIn("theme-toggle", source)
+        self.assertIn("Erntefenster", source)
         self.assertIn("Noch kein Pflanzenfoto", source)
 
     def test_workspace_matches_accepted_information_order(self):
@@ -95,7 +103,7 @@ class DashboardJsContractsTests(unittest.TestCase):
             self.assertIn(text, source)
         self.assertIn('data-action="select-metric"', source)
         self.assertIn('data-action="select-stage"', source)
-        self.assertIn("PlantRun zeichnet keine erfundenen Messwerte.", source)
+        self.assertIn("Für diese Zuordnung liegen noch keine zwei Messpunkte vor.", source)
 
     def test_frontend_uses_recorded_stage_history_and_real_archive_end(self):
         domain = PANEL_DOMAIN_JS.read_text(encoding="utf-8")
@@ -112,12 +120,13 @@ class DashboardJsContractsTests(unittest.TestCase):
         panel = PANEL_ENTRY_JS.read_text(encoding="utf-8")
         views = PANEL_VIEWS_JS.read_text(encoding="utf-8")
         self.assertIn('{ key: "energy", label: "Energie"', domain)
-        self.assertIn('energy: ["energy", "kwh", "wh"]', panel.lower())
+        self.assertIn('energy:["kwh","wh","mwh"]', domain)
+        self.assertIn('sensorProblem(metric,id,state)', panel)
         self.assertIn('itemBinding ? (itemBinding.owner_type === "tent" ? "Zelt" : "Pflanze") : "Nicht zugeordnet"', views)
 
     def test_create_flow_is_three_steps_for_one_plant_and_one_run(self):
         source = panel_source()
-        self.assertIn("1. Sorte und Pflanze", source)
+        self.assertIn("1. Strain und Pflanze", source)
         self.assertIn("2. Ablauf und Sensoren", source)
         self.assertIn("3. Prüfen und anlegen", source)
         self.assertIn('command("create_run"', source)
@@ -141,15 +150,15 @@ class DashboardJsContractsTests(unittest.TestCase):
 
     def test_journal_is_history_first_with_on_demand_editor(self):
         source = panel_source()
-        self.assertIn("Verlauf zuerst", source)
+        self.assertIn('class="journal-history"', source)
         self.assertIn('data-action="open-journal-editor"', source)
         self.assertIn('class="journal-drawer"', source)
         self.assertIn('"create_journal_entry"', source)
         self.assertIn('this._command(command, {', source)
         self.assertIn("occurred_at:", source)
         self.assertIn("run_ids:", source)
-        self.assertIn("const tentEntries", source)
-        self.assertIn("Sensorkontext wird beim Speichern angehängt", source)
+        self.assertIn("journalRows(this._state)", source)
+        self.assertIn("Aktuelle Sensorwerte beim Speichern", source)
 
     def test_journal_attachments_support_upload_caption_and_cover_selection(self):
         source = panel_source()
@@ -181,12 +190,26 @@ class DashboardJsContractsTests(unittest.TestCase):
 
     def test_styles_follow_shape_mobile_focus_and_motion_contracts(self):
         styles = PANEL_STYLES_JS.read_text(encoding="utf-8")
+        tokens = DESIGN_TOKENS_JS.read_text(encoding="utf-8")
         for token in ("--radius-work:24px", "--radius-group:18px", "--radius-control:12px"):
-            self.assertIn(token, styles)
-        self.assertIn("@media(max-width:720px)", styles)
+            self.assertIn(token, tokens)
+        self.assertIn("rebrandThemeLight", tokens)
+        self.assertIn("Inter", tokens)
+        self.assertNotIn("Fraunces", tokens)
+        self.assertIn("--bg:#edf1ec", tokens)
+        self.assertIn("--action-bg:#426d50", tokens)
+        self.assertIn('from "./plantrun-design-tokens.js?v=', styles)
+        self.assertIn(".phase-now", panel_source())
+        self.assertNotIn(".progress-ring", styles)
+        self.assertIn("@container(max-width:720px)", styles)
         self.assertIn("@media(prefers-reduced-motion:reduce)", styles)
         self.assertIn(":focus-visible", styles)
         self.assertIn(".mobile-nav", styles)
+        self.assertIn(".theme-toggle", panel_source())
+        self.assertIn("grid-template-areas:\"page\"", styles)
+        self.assertIn("calc(100dvh - var(--header-height, 0px))", styles)
+        self.assertIn(".stamps", panel_source())
+        self.assertNotIn(".plant-telemetry-grid { grid-template-columns:1fr; }", styles)
 
     def test_lovelace_card_and_editor_remain_registered(self):
         card = CARD_JS.read_text(encoding="utf-8")

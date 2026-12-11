@@ -8,6 +8,7 @@
 - [ ] `custom_components/plantrun/www/plantrun-panel.js` → every `?v=` import query
 - [ ] `custom_components/plantrun/www/plantrun-panel-views.js` → `?v=` import query
 - [ ] `custom_components/plantrun/www/plantrun-panel-dialogs.js` → `?v=` import query
+- [ ] All other `plantrun-panel*.js` modules with versioned imports, including actions, daily and styles
 - [ ] `CHANGELOG.md` → new `## X.Y.Z` section at the top
 - [ ] `README.md` → opening “Version X.Y.Z …” sentence
 - [ ] `docs/ROADMAP.md` → “Current truth” GitHub/HACS tag and live Home Assistant version lines

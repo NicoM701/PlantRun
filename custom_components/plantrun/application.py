@@ -305,8 +305,65 @@ class PlantRunApplication:
             self._journal_draft(payload, attachments=attachments),
         )
 
+    def _command_quick_journal_entry(self, domain: PlantRunDomain, payload: dict[str, Any]) -> None:
+        """Record one observation, including when a client retries a tap."""
+        kind = _text(payload.get("entry_type"), "entry_type")
+        labels = {"water": "Gegossen", "inspect": "Geprüft"}
+        if kind not in labels:
+            raise CommandError("Unbekannte Schnellaktion.")
+        run_id = _text(payload.get("run_id"), "run_id")
+        key = _text(payload.get("quick_id"), "quick_id")
+        state = domain.snapshot()
+        run = next((item for item in state.runs if item.id == run_id), None)
+        if not run or run.status != "active":
+            raise CommandError("Diese Pflanze ist nicht mehr aktiv. Bitte neu laden.")
+        occurred = _iso_time(payload.get("occurred_at"), "occurred_at")
+        for entry in state.journal_entries:
+            if entry.details.get("quick_id") == key:
+                if entry.run_ids == (run_id,) and entry.entry_type == kind:
+                    return
+                raise CommandError("Diese Aktion wurde bereits verwendet.")
+            if (entry.details.get("quick_id") and entry.run_ids == (run_id,)
+                    and entry.entry_type == kind
+                    and abs((entry.occurred_at - occurred).total_seconds()) < 30):
+                raise CommandError("Gerade schon eingetragen. Prüfe das Journal.")
+        domain.add_journal_entry(JournalDraft(
+            tent_id=run.tent_id,
+            run_ids=(run_id,),
+            entry_type=kind,
+            text=labels[kind],
+            occurred_at=occurred,
+            details={"quick_id": key},
+            sensor_snapshot=_mapping(payload.get("sensor_snapshot"), "sensor_snapshot"),
+        ))
+
     def _command_delete_journal_entry(self, domain: PlantRunDomain, payload: dict[str, Any]) -> None:
-        domain.delete_journal_entry(_text(payload.get("entry_id"), "entry_id"))
+        entry_id = _text(payload.get("entry_id"), "entry_id")
+        if "quick_id" in payload:
+            key = _text(payload["quick_id"], "quick_id")
+            entry = next((item for item in domain.snapshot().journal_entries if item.id == entry_id), None)
+            if (not entry or entry.details.get("quick_id") != key or entry.attachments
+                    or entry.updated_at != entry.created_at):
+                raise CommandError("Der Eintrag hat sich geändert. Prüfe das Journal.")
+        domain.delete_journal_entry(entry_id)
+
+    def _command_set_follow_up_done(self, domain: PlantRunDomain, payload: dict[str, Any]) -> None:
+        done = payload.get("done")
+        if not isinstance(done, bool):
+            raise CommandError("done must be a boolean")
+        domain.set_follow_up_done(
+            _text(payload.get("entry_id"), "entry_id"),
+            _text(payload.get("follow_up_at"), "follow_up_at"),
+            done,
+        )
+
+    def _command_update_harvest_details(self, domain: PlantRunDomain, payload: dict[str, Any]) -> None:
+        run_id = _text(payload.get("run_id"), "run_id")
+        run = next((item for item in domain.snapshot().runs if item.id == run_id), None)
+        if not run or run.status != "archived":
+            raise CommandError("Nur abgeschlossene Läufe haben ein Ergebnis.")
+        details = {**run.harvest_details, **_mapping(payload.get("harvest_details"), "harvest_details")}
+        domain.update_harvest_details(run_id, details)
 
     def _command_set_plant_cover(self, domain: PlantRunDomain, payload: dict[str, Any]) -> None:
         domain.set_plant_cover(
@@ -343,6 +400,9 @@ class PlantRunApplication:
             _text(payload.get("confirmation_name"), "confirmation_name"),
         )
 
+    def _command_set_binding_targets(self, domain: PlantRunDomain, payload: dict[str, Any]) -> None:
+        domain.set_binding_targets(_mapping(payload.get("targets"), "targets"))
+
     def _command_set_binding(self, domain: PlantRunDomain, payload: dict[str, Any]) -> None:
         owner = str(payload.get("owner", payload.get("owner_type", "run")))
         if owner == "plant":
@@ -370,7 +430,7 @@ class PlantRunApplication:
         kwargs: dict[str, Any] = {}
         if "run_name" in payload or "friendly_name" in payload:
             kwargs["run_name"] = payload.get("run_name", payload.get("friendly_name"))
-        for field_name in ("nickname", "plant_name", "image", "container", "substrate", "light_schedule"):
+        for field_name in ("nickname", "plant_name", "companion", "image", "container", "substrate", "light_schedule"):
             if field_name in payload:
                 kwargs[field_name] = payload[field_name]
         if "planted_at" in payload:

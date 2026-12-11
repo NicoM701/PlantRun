@@ -160,6 +160,24 @@ def _install_homeassistant_stubs() -> None:
     core.ServiceCall = ServiceCall
     core.callback = callback
     sys.modules["homeassistant.core"] = core
+    event = types.ModuleType("homeassistant.helpers.event")
+    event.async_call_later = lambda *args: lambda: None
+    event.async_track_state_change_event = lambda *args: lambda: None
+    sys.modules["homeassistant.helpers.event"] = event
+    storage = types.ModuleType("homeassistant.helpers.storage")
+
+    class Store:
+        def __init__(self, *_args):
+            self.data = None
+
+        async def async_load(self):
+            return self.data
+
+        async def async_save(self, data):
+            self.data = data
+
+    storage.Store = Store
+    sys.modules["homeassistant.helpers.storage"] = storage
 
     data_flow = types.ModuleType("homeassistant.data_entry_flow")
     data_flow.FlowResult = dict
@@ -467,6 +485,35 @@ class StabilityLifecycleTests(unittest.TestCase):
         self.assertEqual(result["type"], "abort")
         self.assertEqual(result["reason"], "integration_not_ready")
 
+    def test_door_settings_are_private_and_opt_in(self):
+        hass = self._build_hass()
+        entry = sys.modules["homeassistant.config_entries"].ConfigEntry("door-prompt")
+        asyncio.run(self.integration.async_setup_entry(hass, entry))
+        result = []
+        errors = []
+        connection = types.SimpleNamespace(
+            user=types.SimpleNamespace(is_admin=False),
+            send_result=lambda _, value: result.append(value),
+            send_error=lambda _, code, text: errors.append(code),
+        )
+        ws = self.integration.websocket_door_prompt
+        asyncio.run(ws(hass, connection, {"id": 1}))
+        self.assertEqual(errors, ["unauthorized"])
+        self.assertEqual(result, [])
+        connection.user.is_admin = True
+        asyncio.run(ws(hass, connection, {"id": 2}))
+        self.assertFalse(result[0]["rule"]["enabled"])
+        hass.states = types.SimpleNamespace(get=lambda _: types.SimpleNamespace(
+            attributes={"device_class": "door"}))
+        hass.services.async_register("notify", "mobile_app_test", None)
+        rule = {"enabled": True, "contact": "binary_sensor.door", "target": "notify.mobile_app_test"}
+        asyncio.run(ws(hass, connection, {"id": 3, "rule": rule}))
+        self.assertTrue(result[-1]["rule"]["enabled"])
+        self.assertFalse(hass.services.calls)
+        prompt = entry.runtime_data["prompt"]
+        asyncio.run(self.integration.async_unload_entry(hass, entry))
+        self.assertTrue(prompt._closed)
+
     def test_setup_entry_sets_runtime_data_and_registers_module_panel_once(self):
         frontend = sys.modules["homeassistant.components.frontend"]
         frontend._registered.clear()
@@ -640,7 +687,13 @@ class StabilityLifecycleTests(unittest.TestCase):
         manifest_version = json.loads((PLANTRUN_DIR / "manifest.json").read_text(encoding="utf-8"))[
             "version"
         ]
-        module_paths = tuple(sorted((PLANTRUN_DIR / "www").glob("plantrun-panel*.js")))
+        module_paths = tuple(
+            sorted(
+                path
+                for path in (PLANTRUN_DIR / "www").glob("plantrun-*.js")
+                if path.name.startswith("plantrun-panel") or path.name == "plantrun-design-tokens.js"
+            )
+        )
         expected_fingerprint = hashlib.sha256(
             "|".join(
                 f"{path.name}:{path.stat().st_mtime_ns}:{path.stat().st_size}"
@@ -954,7 +1007,12 @@ class StabilityLifecycleTests(unittest.TestCase):
         )
 
         attachment = payload["attachments"][0]
-        self.assertTrue(attachment["url"].startswith("/local/plantrun_uploads/journal_"))
+        self.assertTrue(attachment["url"].startswith("/media/plantrun/journal/journal_"))
+        self.assertEqual(created[0].parent, self.tmpdir / "plantrun_uploads" / "journal")
+        self.assertEqual(self.integration._media_path_for_url(hass,attachment["url"]),created[0])
+        self.assertIsNone(self.integration._media_path_for_url(hass,"/media/plantrun/journal/../other.png"))
+        self.assertEqual(self.integration._read_private_photo(created[0]),
+                         "data:image/png;base64," + base64.b64encode(png).decode("ascii"))
         self.assertTrue(attachment["url"].endswith(".png"))
         self.assertTrue(attachment["owned_by_plantrun"])
         self.assertEqual(len(created), 1)

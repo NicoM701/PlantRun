@@ -4,12 +4,72 @@
 
 PlantRun is a Home Assistant custom integration for tracking cultivation runs end to end.
 
-Version 0.8.2 is the current release after the usable rebuild. Its
-production sidebar follows the accepted one-plant-per-run model, three-step
-creation flow, history-first Journal, direct Stage changes, Recorder workspace,
-Archive, and warned Permanent
-Deletion. The HTML under `custom_components/plantrun/www/prototype/` remains
-disposable design evidence.
+Version 0.9.0 is the current release. The built-in sidebar includes two
+illustrated views, a compact environmental overview, a daily round, a Journal
+and an Archive. Existing v3 data is retained.
+
+### Daily panel
+
+In **Heute**, choose **Gegossen** or
+**Geprüft** on one plant to log an event with the available current sensor
+values. **Ergänzen** opens that entry to add details, a photo or a follow-up.
+**Rückgängig** removes the unchanged quick entry. A follow-up appears on the
+overview until completed and can be reopened in the Journal. It does not
+schedule a Home Assistant automation or send a notification.
+
+Choose **Blattliga** or **Kleebucht** beside the light control. Both scenes
+show the Strain (when known), stage, day and last watering for each plant.
+An optional **Rundgang** walks through active plants missing an entry today.
+Skipping never creates an entry. Manual selection outside a round stays put.
+The two illustrated worlds share one Journal, with a seven-day filter,
+event icons, expandable details and optional watering amounts in millilitres.
+A comparison requires a snapshot from the same soil sensor during its current
+assignment, captured within five minutes of the event. The figures are
+illustrations and do not assess plant health.
+
+### Companions and reminders
+
+**Album** shows five illustrated stages per companion. A recorded stage change
+updates the plant and earlier journal rows retain their historical illustration.
+Custom stages keep the last recognized appearance. The optional v3 plant field
+`companion` defaults to the plant's original position modulo four. Badges are
+derived from journal days, photos and recorded stages, with no streak penalty.
+
+Select the meter strip to open **Zeltcheck**. Change the look in place,
+inspect sensor assignments and select **Ziele** to customize a sensor's
+range. The initial display ranges are 18–28 °C, 40–70% air humidity and
+20–65% soil moisture. They are editable visual defaults. Clear both limits to
+disable an assessment. Other readings start neutral. Cumulative energy
+remains a counter. The green segment shows the selected interval, and the
+marker shows the current value. The summary distinguishes out-of-range,
+missing or ambiguous readings and values without targets. A new sensor
+assignment starts with fresh limits. Power and energy have separate bindings.
+
+The bell opens the reminder tab of **Zeltcheck**. The door reminder is off by default. An HA administrator can select a contact,
+a persistent notification or a Companion App target, and timing rules. Defaults
+are 30 seconds open, 5 minutes after closing, a 3-hour cooldown and quiet hours
+from 22:00 to 08:00 in the HA time zone. A new opening resets the delay.
+Unknown states, reloads and restarts cancel pending visits. Last notification
+time and settings persist in a separate HA Store per config entry.
+A visit produces no journal entry. Notifications are skipped when a new entry
+was made during the visit or all active plants already have an entry today.
+The link opens the round at `/plantrun-dashboard?round=1`.
+
+New Journal photos are written under the HA config directory in
+`plantrun_uploads/journal` and retrieved through the authenticated PlantRun
+WebSocket. Existing images keep their URLs. Older files served from
+`/local/` remain accessible to anyone who can reach HA and knows the exact
+URL, as described in the [HA file hosting documentation](https://www.home-assistant.io/integrations/http/#hosting-files).
+
+**Als Vorlage verwenden** in a plant's details starts a fresh three-step run
+with the prior plant data and phase plan. It leaves the old journal, photos,
+result and plant sensor assignments in their original run.
+
+Run the optional browser smoke test with `python scripts/check_daily_panel.py`
+using Playwright and local Chrome. It exercises the real application command
+layer in memory, with fixture sensors and a simulated Home Assistant transport.
+The separate domain checks use `node --test tests/daily_panel.test.mjs`.
+Installation, live Recorder and photo handling, and Marketplace upgrades are separate checks.
 
 It combines:
 - guided run setup
@@ -70,11 +130,6 @@ a frontend build toolchain.
 - an atomic v3 domain store with the former v2 records retained in a hidden backup bucket
 - additive Journal Attachment metadata; older v3 records load without changes
 - an idempotent acceptance-ledger import command
-
-The owner's acceptance cycle began on August 25, 2026. The rebuild imports that
-cycle into the v3 store. Older v2 runs remain inside the Home Assistant backup
-and the store's hidden legacy bucket, but the rebuilt sidebar does not mix them
-into the new cultivation history.
 
 ---
 

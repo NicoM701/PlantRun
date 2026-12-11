@@ -2,6 +2,7 @@
 import base64
 import binascii
 import copy
+from dataclasses import asdict
 import logging
 import re
 from datetime import datetime, timezone
@@ -41,6 +42,7 @@ from .device_cleanup import (
     device_may_be_removed,
     live_run_ids,
 )
+from .door_prompt import setup_prompt
 from .domain import DomainError
 from .history_context import build_binding_history_context
 from .models import Binding, CultivarSnapshot, Note, Phase, RunData
@@ -74,6 +76,7 @@ CANONICAL_PHASES = {
     "harvested": "Harvested",
 }
 UPLOADS_SUBDIR = "plantrun_uploads"
+PRIVATE_PHOTO_PREFIX = "/media/plantrun/journal/"
 _OBSOLETE_LEGACY_ENTITY_IDS = {
     "sensor.plantrun_active_cultivar",
     "sensor.plantrun_active_phase",
@@ -150,7 +153,7 @@ async def _prepare_journal_attachments(
         return payload, []
 
     prepared = copy.deepcopy(payload)
-    output_dir = Path(hass.config.path("www", UPLOADS_SUBDIR))
+    output_dir = Path(hass.config.path(UPLOADS_SUBDIR, "journal"))
     created_paths: list[Path] = []
     normalized: list[dict[str, Any]] = []
     total_bytes = 0
@@ -179,7 +182,7 @@ async def _prepare_journal_attachments(
             created_paths.append(output_path)
             attachment.update(
                 {
-                    "url": f"/local/{UPLOADS_SUBDIR}/{output_path.name}",
+                    "url": f"{PRIVATE_PHOTO_PREFIX}{output_path.name}",
                     "captured_at": attachment.get("captured_at")
                     or datetime.now(timezone.utc).isoformat(),
                     "kind": "photo",
@@ -203,16 +206,44 @@ async def _prepare_journal_attachments(
 
 def _media_path_for_url(hass: HomeAssistant, url: str) -> Path | None:
     """Resolve only PlantRun-owned local media URLs inside the upload directory."""
-    prefix = f"/local/{UPLOADS_SUBDIR}/"
-    if not url.startswith(prefix):
+    legacy = f"/local/{UPLOADS_SUBDIR}/"
+    if url.startswith(PRIVATE_PHOTO_PREFIX):
+        root = Path(hass.config.path(UPLOADS_SUBDIR, "journal"))
+        name = url[len(PRIVATE_PHOTO_PREFIX):]
+    elif url.startswith(legacy):
+        root = Path(hass.config.path("www", UPLOADS_SUBDIR))
+        name = url[len(legacy):]
+    else:
         return None
-    root = Path(hass.config.path("www", UPLOADS_SUBDIR)).resolve()
-    candidate = (root / url[len(prefix) :]).resolve()
+    if not re.fullmatch(r"journal_[a-f0-9]{32}\.(?:jpg|jpeg|webp|png)", name):
+        return None
+    return root / name
+
+
+def _read_private_photo(path: Path) -> str:
+    if path.is_symlink() or path.stat().st_size > JOURNAL_ATTACHMENT_MAX_BYTES:
+        raise ValueError("Invalid photo")
+    raw, mime, _suffix = _decode_journal_image(base64.b64encode(path.read_bytes()).decode("ascii"))
+    return f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
+
+
+@websocket_api.websocket_command({"type": "plantrun/journal_photo", "url": str})
+@websocket_api.async_response
+async def websocket_journal_photo(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> None:
+    """Only serve photos referenced by the authenticated journal."""
+    app = _application_for_hass(hass)
+    url = msg["url"]
+    path = _media_path_for_url(hass, url)
+    if (not app or not path or not url.startswith(PRIVATE_PHOTO_PREFIX)
+            or url not in _journal_media_urls(app.state())):
+        connection.send_error(msg["id"], "not_found", "Foto nicht gefunden.")
+        return
     try:
-        candidate.relative_to(root)
-    except ValueError:
-        return None
-    return candidate
+        data = await hass.async_add_executor_job(partial(_read_private_photo, path))
+    except (OSError, ValueError):
+        connection.send_error(msg["id"], "not_found", "Foto nicht verfügbar.")
+        return
+    connection.send_result(msg["id"], {"data": data})
 
 
 def _journal_media_urls(state: dict[str, Any]) -> set[str]:
@@ -276,6 +307,32 @@ def _application_for_hass(hass: HomeAssistant) -> PlantRunApplication | None:
     return None
 
 
+@websocket_api.websocket_command({
+    "type": "plantrun/door_prompt",
+    vol.Optional("rule"): dict,
+})
+@websocket_api.async_response
+async def websocket_door_prompt(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> None:
+    """Keep the contact, recipient and rule private to HA administrators."""
+    if not connection.user.is_admin:
+        connection.send_error(msg["id"], "unauthorized", "Nur für Administratoren.")
+        return
+    prompt = next((data["prompt"] for data in hass.data.get(DOMAIN, {}).values()
+                   if isinstance(data, dict) and "prompt" in data), None)
+    if not prompt:
+        connection.send_error(msg["id"], "not_loaded", "PlantRun ist nicht geladen.")
+        return
+    try:
+        if "rule" in msg:
+            await prompt.configure(msg["rule"])
+        connection.send_result(msg["id"], {"rule": asdict(prompt.rule)})
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid_rule", str(err))
+    except Exception:
+        _LOGGER.exception("PlantRun could not update reminder settings")
+        connection.send_error(msg["id"], "save_failed", "Regel konnte nicht gespeichert werden.")
+
+
 @websocket_api.websocket_command({"type": "plantrun/get_state"})
 @websocket_api.async_response
 async def websocket_get_state(
@@ -335,6 +392,16 @@ async def websocket_command(
         connection.send_error(msg["id"], "command_failed", "PlantRun konnte den Befehl nicht ausführen")
         return
 
+    # The v3 store has already rebuilt its HA projections. Publish them now so
+    # a phase or sensor change does not wait for the next coordinator poll.
+    for runtime in hass.data.get(DOMAIN, {}).values():
+        if isinstance(runtime, dict) and runtime.get("application") is application:
+            try:
+                runtime["coordinator"].async_set_updated_data(runtime["storage"].runs)
+            except Exception:
+                # The command is committed. Never report a failed write or retry it.
+                _LOGGER.exception("PlantRun could not refresh the sensor projections")
+            break
     await _cleanup_removed_journal_media(hass, before_state, state)
     connection.send_result(msg["id"], state)
 
@@ -516,6 +583,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     if not hass.data[DOMAIN].get("_ws_registered"):
         websocket_api.async_register_command(hass, websocket_get_state)
+        websocket_api.async_register_command(hass, websocket_door_prompt)
+        websocket_api.async_register_command(hass, websocket_journal_photo)
         websocket_api.async_register_command(hass, websocket_command)
         websocket_api.async_register_command(hass, websocket_get_runs)
         websocket_api.async_register_command(hass, websocket_get_run)
@@ -559,6 +628,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
+    runtime_data["prompt"] = await setup_prompt(hass, entry, application)
 
     def resolve_target_run(call: ServiceCall) -> RunData:
         """Resolve target run from explicit id/name or active run compatibility args."""
@@ -1145,6 +1215,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
+        prompt = hass.data[DOMAIN].get(entry.entry_id, {}).get("prompt")
+        if prompt:
+            prompt.close()
         hass.data[DOMAIN].pop(entry.entry_id, None)
         entry.runtime_data = None
         has_other_entries = any(

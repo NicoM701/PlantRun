@@ -58,6 +58,116 @@ class YieldingStorage(RecordingStorage):
 
 
 class TestPlantRunApplication(unittest.TestCase):
+    def test_sensor_target_survives_restart_and_archiving_is_lossless(self):
+        storage = RecordingStorage()
+        app = PlantRunApplication(storage)
+        start = "2026-02-01T10:00:00Z"
+        state = asyncio.run(app.execute("create_run", dict(
+            run_name="Basil", plant_name="Basil", planted_at=start,
+            bindings=[dict(owner="tent", metric_type="humidity", entity_id="sensor.air")],
+        )))
+        run = state["runs"][0]
+        binding = state["sensor_bindings"][0]["id"]
+        target = dict(minimum=30, maximum=63, unit="%")
+        asyncio.run(app.execute("set_binding_targets", {"targets": {binding: target}}))
+        for bad in (dict(target,minimum=80),dict(target,maximum=101),dict(target,minimum=True)):
+            with self.assertRaises(domain_module.ValidationError):
+                asyncio.run(app.execute("set_binding_targets", {"targets":{binding:bad}}))
+        self.assertEqual(app.state()["sensor_bindings"][0]["target"],target)
+        state = asyncio.run(app.execute("quick_journal_entry", dict(
+            run_id=run["id"], quick_id="test", entry_type="inspect", occurred_at=start,
+        )))
+        asyncio.run(app.execute("archive_run", dict(run_id=run["id"],occurred_at="2026-04-04T11:00:00Z")))
+        storage.domain = PlantRunDomain.from_state(storage.commits[-1])
+        self.assertEqual(app.state()["journal_entries"],state["journal_entries"])
+        self.assertEqual(app.state()["sensor_bindings"],state["sensor_bindings"])
+        self.assertEqual(app.state()["runs"][0]["stage_history"],run["stage_history"])
+        self.assertEqual(app.state()["runs"][0]["status"],"archived")
+        self.assertEqual(app.state()["plants"],state["plants"])
+
+    def test_companion_survives_reload_and_old_plants_have_distinct_defaults(self):
+        storage = RecordingStorage()
+        app = PlantRunApplication(storage)
+        for name in ("Mint", "Dill"):
+            state = asyncio.run(app.execute("create_run", dict(
+                run_name=name, plant_name=name, planted_at="2026-09-10T10:00:00Z",
+            )))
+        old = storage.domain.export_state()
+        for plant in old["plants"]:
+            plant.pop("companion")
+        storage.domain = PlantRunDomain.from_state(old)
+        self.assertEqual([p["companion"] for p in app.state()["plants"]], [0,1])
+        run_id = state["runs"][1]["id"]
+        asyncio.run(app.execute("update_run", dict(run_id=run_id, companion=3)))
+        with self.assertRaises(domain_module.ValidationError):
+            asyncio.run(app.execute("update_run", dict(run_id=run_id, companion=4)))
+        saved = PlantRunDomain.from_state(storage.commits[-1]).export_state()
+        self.assertEqual(saved["plants"][1]["companion"],3)
+
+    def test_quick_actions_retry_undo_and_concurrent_edit(self):
+        storage = RecordingStorage()
+        app = PlantRunApplication(storage)
+        now = "2026-09-10T12:00:00+02:00"
+        state = asyncio.run(app.execute("create_run", dict(
+            run_name="Minze", plant_name="Minze", planted_at=now,
+        )))
+        run = state["runs"][0]
+        payload = dict(run_id=run["id"], quick_id="key", entry_type="water",
+                       sensor_snapshot={"sensor.test": "22 °C"}, occurred_at=now)
+        for _ in range(2):
+            state = asyncio.run(app.execute("quick_journal_entry", payload))
+        self.assertEqual(len(state["journal_entries"]), 1)
+        entry = state["journal_entries"][0]
+        self.assertEqual(entry["run_ids"], [run["id"]])
+        self.assertEqual(entry["sensor_snapshot"], payload["sensor_snapshot"])
+        with self.assertRaises(CommandError):
+            asyncio.run(app.execute("quick_journal_entry", dict(payload, quick_id="second")))
+        undo = dict(entry_id=entry["id"], quick_id="key")
+        state = asyncio.run(app.execute("delete_journal_entry", undo))
+        self.assertFalse(state["journal_entries"])
+        state = asyncio.run(app.execute("quick_journal_entry", dict(payload, entry_type="inspect")))
+        entry = state["journal_entries"][0]
+        follow = "2026-09-12T12:00:00+02:00"
+        data = dict(entry, entry_id=entry["id"], text="Später prüfen",
+                    details=dict(entry["details"], follow_up_at=follow))
+        asyncio.run(app.execute("update_journal_entry", data))
+        with self.assertRaises(CommandError):
+            asyncio.run(app.execute("delete_journal_entry", dict(undo, entry_id=entry["id"])))
+        with self.assertRaises(domain_module.ValidationError):
+            asyncio.run(app.execute("set_follow_up_done", dict(
+                entry_id=entry["id"], follow_up_at=now, done=True,
+            )))
+        for done in (True, False):
+            state = asyncio.run(app.execute("set_follow_up_done", dict(
+                entry_id=entry["id"], follow_up_at=follow, done=done,
+            )))
+            restored = PlantRunDomain.from_state(storage.domain.export_state()).snapshot()
+            saved = restored.journal_entries[0]
+            self.assertEqual("follow_up_done_at" in saved.details, done)
+            self.assertEqual(saved.text, "Später prüfen")
+            self.assertEqual(saved.sensor_snapshot, payload["sensor_snapshot"])
+
+    def test_archived_yield_correction_preserves_other_facts_and_window(self):
+        app = PlantRunApplication(RecordingStorage())
+        now = "2026-09-10T12:00:00+02:00"
+        state = asyncio.run(app.execute("create_run", dict(
+            run_name="Salbei", plant_name="Salbei", planted_at=now,
+        )))
+        run_id = state["runs"][0]["id"]
+        payload = dict(run_id=run_id, harvest_details={"dry_yield_g": 0})
+        with self.assertRaises(CommandError):
+            asyncio.run(app.execute("update_harvest_details", payload))
+        state = asyncio.run(app.execute("archive_run", dict(
+            run_id=run_id, occurred_at=now, harvest_details={"other": "keep"},
+        )))
+        corrected = asyncio.run(app.execute("update_harvest_details", payload))["runs"][0]
+        self.assertEqual(corrected["harvest_details"], {"dry_yield_g": 0, "other": "keep"})
+        self.assertEqual(corrected["ended_at"], state["runs"][0]["ended_at"])
+        with self.assertRaises(CommandError):
+            asyncio.run(app.execute("quick_journal_entry", dict(
+                run_id=run_id, quick_id="key", entry_type="inspect", occurred_at=now,
+            )))
+
     def test_create_run_is_one_atomic_command_and_returns_complete_state(self) -> None:
         storage = RecordingStorage()
         app = PlantRunApplication(storage)

@@ -8,37 +8,15 @@ The first target is deliberately narrow: record the cultivation cycle that has a
 
 ## Current truth
 
-- GitHub and HACS publish `v0.8.2` as the current release after the first usable rebuild.
-- `v0.8.2` prunes leftover legacy PlantRun device-registry shells on setup or reload and allows Home Assistant to delete orphan run devices.
-- The current branch now contains the first Journal media slice: authenticated photo upload, caption/source metadata, safe PlantRun-owned file cleanup, and explicit Plant Cover selection. Its Home Assistant live gate is still pending.
-- Home Assistant runs `v0.8.2` with the PlantRun config entry loaded.
-- The live v3 store contains one Growzelt, the Diesel Auto and Tangerine Dream Auto Runs, and five accepted Journal Entries from August 25, 2026.
-- A second Home Assistant restart preserved the complete v3 state and the rebuilt sidebar rendered both Plants afterward.
-- The authenticated live SeedFinder search returns matching results for Diesel Automatic by Royal Queen Seeds and Tangerine Dream Automatic by Zamnesia. The current live responses do not yet include a duration or image, and the imported acceptance Runs do not prove the full create-flow interaction.
-- Home Assistant currently exposes the Growzelt light through an enabled 20:00 on automation, an enabled 14:00 off automation, the SmartPlug switch, a power sensor in W, and an accumulated energy sensor in kWh. The former 16:00 off automation still exists but is disabled.
-- The former Amnesia and Purple Cookie Kush records remain only in the hidden legacy bucket and the full Home Assistant backup `Before_PlantRun_v0.7.0_rebuild_2026-08-26`. Their leftover device-registry shells were removed in `v0.8.2`; they do not appear in the rebuilt sidebar.
-- The permanent-deletion flow remains the only supported way for a user to remove a rebuilt Run.
-
-## Working rule
-
-Build the smallest honest PlantRun first, then use it during the current cycle. Do not polish all review screens before the core capture loop works. Do not publish the old `0.6.1` overhaul as if it were the rebuild.
-
-## Phase 0: protect the current cycle
-
-Goal: make the gap before the first usable rebuild short and recoverable.
-
-Work:
-
-- Record the planting date, plants, strains, breeders, and any events that have already happened in a temporary import ledger.
-- Export the current PlantRun runs through its supported websocket contract and take a Home Assistant backup before changing the installed integration.
-- Classify the existing Amnesia and Purple Cookie Kush records as either keep or discard. No migration may silently decide this.
-- Define a small import format for the temporary ledger so the first rebuilt version can ingest it once.
-- Freeze HACS updates and Home Assistant restarts related to PlantRun until the backup and import path have been tested.
-
-Gate:
-
-- Every fact recorded since the current cycle began exists in a readable export or ledger with an explicit timestamp and plant target.
-- The owner has decided which legacy runs matter.
+- GitHub and Marketplace release target `v0.9.0` contains both illustrated looks,
+  guided rounds, editable range indicators, the Journal, companion albums and
+  an optional door reminder.
+- Home Assistant live validation baseline is `v0.9.0`. Verify the loaded
+  manifest after restarting, independently from the Marketplace download.
+- The storage contract remains v3. A plant can carry its companion and each
+  dated sensor binding can carry a range. Existing assignments are retained.
+- Earlier prototype assets and personal intake material are outside the release.
+  The original rollout milestones below are historical planning notes.
 
 ## Phase 1: usable capture slice
 
@@ -138,7 +116,7 @@ Gate:
 - A Plant Sensor reassignment shows the correct entity for each historical period.
 - A completed Run retains its long-term view after raw Recorder data expires.
 - Unit mismatches fail visibly and never present power as accumulated energy.
-- Selecting the Growzelt SmartPlug discovers the enabled 14:00 off and 20:00 on automations, ignores the disabled 16:00 rule, and displays the resulting 18/6 plan without storing those times as installation-specific defaults.
+- Selecting a smart plug discovers enabled lighting automations and ignores disabled rules.
 - Changing or disabling a linked automation updates the displayed plan and preserves the earlier Lighting Source period for historical Runs.
 - A rule that PlantRun cannot resolve shows its actual Home Assistant source and never invents a fixed light cycle.
 

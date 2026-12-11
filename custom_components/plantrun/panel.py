@@ -24,7 +24,13 @@ _MANIFEST_VERSION = json.loads(
     (_COMPONENT_PATH / "manifest.json").read_text(encoding="utf-8")
 )["version"]
 _PANEL_SCRIPT_PATH = _COMPONENT_PATH / "www" / "plantrun-panel.js"
-_PANEL_MODULE_PATHS = tuple(sorted(_PANEL_SCRIPT_PATH.parent.glob("plantrun-panel*.js")))
+_PANEL_MODULE_PATHS = tuple(
+    sorted(
+        path
+        for path in _PANEL_SCRIPT_PATH.parent.glob("plantrun-*.js")
+        if path.name.startswith("plantrun-panel") or path.name == "plantrun-design-tokens.js"
+    )
+)
 _PANEL_MODULE_FINGERPRINT = hashlib.sha256(
     "|".join(
         f"{path.name}:{path.stat().st_mtime_ns}:{path.stat().st_size}"
