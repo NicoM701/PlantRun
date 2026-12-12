@@ -1,15 +1,15 @@
-import { gaugeBar } from "./plantrun-panel-setup.js?v=0.9.0";
+import { gaugeBar } from "./plantrun-panel-setup.js?v=0.10.0";
 import {
-  imageSource, bindingForMetric, bindingIssue, currentStage, daysSince, escapeHtml as e, formatDate,
+  imageSource, bindingForMetric, bindingIssue, assessSensor, currentStage, daysSince, escapeHtml as e, formatDate,
   harvestEstimate, journalRows, localDay, plantName, recentDays,
-  runStart, stageLabel, cultivarName, dailyRound, careSummary, journalKind, recordedAmount, moistureChange, breederName, growthAt, growthArt, milestones, stagePlan, gaugeReading,
-} from "./plantrun-panel-domain.js?v=0.9.0";
+  runStart, runEnd, stageLabel, cultivarName, dailyRound, careSummary, journalKind, recordedAmount, moistureChange, breederName, growthAt, growthArt, milestones, stagePlan,
+} from "./plantrun-panel-domain.js?v=0.10.0";
 
-import { buddy, icon } from "./plantrun-panel-art.js?v=0.9.0";
+import { buddy, icon } from "./plantrun-panel-art.js?v=0.10.0";
 
 export const looks = [
-  ["pixel", "Blattliga", "Wähle deinen Begleiter im Pixel-Abenteuer.", "#ffda65"],
-  ["island", "Kleebucht", "Besuche die Töpfe in deinem Inselgarten.", "#71dfc6"],
+  ["pixel", "Blattliga", "Vier Begleiter im Pixeltal."],
+  ["island", "Kleebucht", "Bunte Töpfe im Inselgarten."],
 ];
 
 export function companionIndex(panel, run) {
@@ -54,7 +54,7 @@ function filmstrip(run) {
     (entry.attachments || []).filter(photo => photo.url).map(photo => ({photo,entry})));
   if (!photos.length) return "";
   return `<div class="filmstrip">${photos.sort((a,b) => Date.parse(b.photo.captured_at) - Date.parse(a.photo.captured_at)).map(({photo,entry}) =>
-    `<button type="button" data-action="day" data-day="${localDay(entry.occurred_at)}" data-run-id="${e(run.id)}">
+    `<button type="button" data-action="show-event" data-entry-id="${e(entry.id)}" data-day="${localDay(entry.occurred_at)}" data-run-id="${e(run.id)}">
       <img loading="lazy" ${imageSource(photo.url)} alt="${e(photo.caption || "Journalfoto")}">
       <span>Tag ${daysSince(runStart(run), photo.captured_at)}</span>
     </button>`).join("")}</div>`;
@@ -75,8 +75,8 @@ function facts(panel, run) {
     strain:strain === name || strain === "Strain nicht erfasst" ? "" : e(strain),
     water:water ? e(relativeTime(water.occurred_at)) : "Kein Eintrag",
     sensorIssue:issue,
-    gauge:live ? gaugeReading(binding,panel._hass.states[binding.entity_id || binding.sensor_id],issue,run) : null,
-    moisture:live ? e(live.value) : "", percent:live && live.value.includes("%") ? Number(live.raw) : NaN,
+    gauge:live ? assessSensor(binding,panel._hass.states[binding.entity_id || binding.sensor_id],issue,run) : null,
+    moisture:live ? e(live.value) : "",
     breeder:e(breederName(run)),
     change:moistureChange(binding, latest, live),
     latest, changed, due, estimate:estimate === "Noch keine Schätzung" ? "" : `Erntefenster · ${e(estimate)}`,
@@ -87,17 +87,21 @@ function hud(panel, run, focus, pending) {
   const f = facts(panel, run);
   const logged = !pending.includes(run);
   const level = f.gauge ? gaugeBar(f.gauge) : "";
-  return `<button type="button" data-action="focus-plant" data-run-id="${f.id}" class="actor" aria-pressed="${run === focus}">
-    <span class="figure">${plantAvatar(panel,run)}
+  const measured = f.gauge?.index !== undefined;
+  const moistureLabel = measured ? `${f.gauge.index.toLocaleString("de-DE")}/100` : f.moisture;
+  return `<button type="button" data-action="focus-plant" data-run-id="${f.id}" class="actor" data-part-key="actor-${f.id}" aria-pressed="${run === focus}">
+    <span class="figure friend-${companionIndex(panel,run)}">${plantAvatar(panel,run)}
+      <span class="sleep-sign" aria-hidden="true">z<span>z</span></span>
+      ${panel._reaction?.id===run.id ? `<span class="cheer" aria-hidden="true" data-part-key="joy-${panel._reaction.key}">${icon(panel._reaction.badge ? "medal" : ["sprig","sun","moon","drop"][companionIndex(panel,run)])}</span>` : ""}
       ${logged ? `<span class="reward" aria-label="Heute eingetragen" title="Heute eingetragen">${icon("check")}</span>` : ""}
     </span>
     <span class="tag">
-      <span class="tag-head"><b>${f.name}</b><small>Tag ${f.day}</small></span>
+      <span class="tag-head"><b title="${f.name}">${f.name}</b><small>Tag ${f.day}</small></span>
       ${f.strain ? `<strong class="strain">${f.strain}</strong>` : ""}
-      <span class="phase-now">${icon("sprig")}${f.stage}
+      <span class="phase-now">${icon("sprig")}<span class="phase-title" title="${f.stage}">${f.stage}</span>
         ${f.phaseDays !== null ? `<small>${f.phaseDays ? `seit ${f.phaseDays} T.` : "seit heute"}</small>` : ""}</span>
       ${f.sensorIssue ? `<span class="attention">${icon("alert")} Boden prüfen</span>` : ""}
-      ${f.moisture ? `<span class="stat range-${f.gauge.key}"><span>Boden</span> ${level}<b>${f.moisture}</b></span>${f.gauge.key === "out" ? `<small class="attention">${e(f.gauge.label)}</small>` : ""}` : ""}
+      ${f.moisture ? `<span class="stat range-${f.gauge.key}"><span>${measured ? "Bodenindex" : "Rohwert"}</span> ${level}<b>${moistureLabel}</b></span>${!["good","plain"].includes(f.gauge.key) ? `<small class="attention">${e(f.gauge.label)}</small>` : ""}` : ""}
       <span class="drink" title="Zuletzt gegossen">${icon("drop")}${f.water === "Kein Eintrag" ? "Noch kein Gießen" : `<span>Gegossen </span>${f.water}`}</span>
       ${f.due ? `<span class="attention">${icon("clock")} Termin fällig</span>` : ""}
     </span>
@@ -111,7 +115,8 @@ function guide(panel, round, focus) {
   const count = `${done}/${active.length}`;
   const more = pending.length && inRound && pending.length>1;
   return `<div class="guide" aria-label="Heutige Einträge">
-    <strong>${icon(pending.length ? "book" : "check")}${pending.length ? `${inRound ? "Rundgang" : "Heute"} ${count}` : `Runde komplett · ${count}`}</strong>
+    <strong>${icon(pending.length ? "book" : "check")}${pending.length ? `${inRound ? "Rundgang" : "Heute"} ${count}` : `Runde komplett · ${count}`}
+      <progress class="round-progress" max="${active.length}" value="${done}" aria-label="Heute dokumentiert"></progress></strong>
     <button class="album-link" data-action="album" data-run-id="${e(focus.id)}" aria-label="Album für ${e(plantName(focus))} öffnen">${icon("medal")} Album ${badges.earned}/${badges.goals.length}</button>
     ${more ? `<button data-action="skip-round">Weiter ${icon("arrow")}</button>` : ""}
     ${pending.length ? `<button data-action="${inRound ? "stop-round" : "start-round"}" title="${inRound ? "Rundgang beenden" : "Nacheinander die Pflanzen ohne heutigen Eintrag aufrufen"}">${inRound ? "Beenden" : "Rundgang starten"}${inRound ? "" : icon("arrow")}</button>` : ""}
@@ -130,6 +135,18 @@ function lastEvent(f) {
   </button>`;
 }
 
+function atmosphere(panel) {
+  const hour = new Date().getHours();
+  const night = hour >= 22 || hour < 6;
+  const weather = Object.keys(panel._hass.states || {}).find(id=>id.startsWith("weather.") &&
+    !["unknown","unavailable"].includes(panel._hass.states[id]?.state));
+  const condition = panel._hass.states[weather]?.state;
+  const sky = ["rainy","pouring","lightning-rainy"].includes(condition) ? "rain" :
+    ["snowy","snowy-rainy"].includes(condition) ? "snow" : ["cloudy","fog","partlycloudy"].includes(condition) ? "clouds" : "clear";
+  return `<div class="scenery ${night ? "sleeping" : ""} sky-${sky}">
+    <span class="atmosphere" aria-hidden="true">${night ? icon("moon") : ""}</span>`;
+}
+
 function landscape(panel, round, focus) {
   const runs = round.active;
   const f = facts(panel,focus);
@@ -138,8 +155,8 @@ function landscape(panel, round, focus) {
   const tent = panel._activeTent();
   const date = new Date().toLocaleDateString("de-DE",{weekday:"short",day:"numeric",month:"long"});
   return `<div class="landscape">
-    <div class="scenery">
-      <header class="sky"><div><h1>${e(tent?.name || "Mein Zelt")}</h1><time>${date}</time></div>${panel._renderTentStrip(tent)}</header>
+    ${atmosphere(panel)}
+      <header class="sky"><div><h1 title="${e(tent?.name || "Mein Zelt")}">${e(tent?.name || "Mein Zelt")}</h1><time>${date}</time></div>${panel._renderTentStrip(tent)}</header>
       <div class="party" data-count="${party.length}">${party.map(run => hud(panel,run,focus,round.pending)).join("")}</div>
     </div>
     ${runs.length > 2 ? `<nav class="selector" aria-label="Pflanze auswählen">${runs.map(run =>
@@ -148,7 +165,7 @@ function landscape(panel, round, focus) {
       <div class="dialogue">
         <div><h2>${f.name}${f.breeder ? ` <small>· ${f.breeder}</small>` : ""}</h2>
           <div class="latest-line">${lastEvent(f)}</div>
-          ${f.change && !f.due && f.change.previous !== f.change.current ? `<small class="change">Boden seit Eintrag · ${f.change.previous.toLocaleString("de-DE")} → ${f.change.current.toLocaleString("de-DE")} %</small>` : ""}
+          ${f.change && !f.due && f.change.previous !== f.change.current ? `<small class="change">Rohwert seit Eintrag · ${f.change.previous.toLocaleString("de-DE")} → ${f.change.current.toLocaleString("de-DE")} %</small>` : ""}
           ${f.estimate ? `<small>${f.estimate}</small>` : ""}
         </div>
         <button type="button" class="open-details" data-action="open-run" data-run-id="${f.id}" aria-label="${f.name} öffnen">Details ${icon("arrow")}</button>
@@ -181,16 +198,26 @@ export function daily(panel) {
   const rows = journalRows(panel._state);
   const round = dailyRound(panel._state.runs);
   const focus = round.active.find(r => r.id === panel._selectedRunId) || round.active[0];
+  const previous = !focus && panel._state.runs.slice().sort((a,b)=>Date.parse(runEnd(b))-Date.parse(runEnd(a)))[0];
   const upcoming = rows.filter(({entry}) => !entry.details?.follow_up_done_at && Number.isFinite(Date.parse(entry.details?.follow_up_at)))
     .sort((a,b) => Date.parse(a.entry.details.follow_up_at) - Date.parse(b.entry.details.follow_up_at));
   return `<section class="tent-overview">
+    ${focus ? panel._renderReturn() || panel._renderSunday(focus) : ""}
     ${focus ? `<div class="plant-gallery">${landscape(panel,round,focus)}</div>` :
-      `<div class="landscape empty-scene"><div class="scenery"><header class="sky"><div><h1>${e(panel._activeTent()?.name || "Mein Zelt")}</h1></div>${panel._renderTentStrip()}</header>
-      <article class="welcome">${buddy(0,"young")}<div><h2>${panel._state.runs.length ? "Platz für die nächste Pflanze" : "Deine erste Pflanze"}</h2>
-      <button class="primary" data-action="open-create">${icon("plus")} Pflanze anlegen</button>
-      ${panel._state.runs.length ? `<button class="quiet" data-action="navigate" data-screen="archive">Archiv (${panel._state.runs.length}) ${icon("arrow")}</button>` : ""}</div></article></div></div>`}
-    ${upcoming.length ? `<section class="upcoming"><h2>Wiedervorlage</h2>${upcoming.map(({entry,runs}) => `<div><span><b>${e(runs.map(plantName).join(", ") || panel._activeTent()?.name)}</b> · ${e(entry.text)}</span>${followUp(entry)}</div>`).join("")}</section>` : ""}
-    ${focus ? `<section class="week"><header><h2>${e(plantName(focus))} · 7 Tage</h2><button class="quiet" data-action="all-entries" data-run-id="${e(focus.id)}">Journal ${icon("arrow")}</button></header>
+      `<div class="landscape empty-scene">${atmosphere(panel)}<header class="sky"><div><h1>${e(panel._activeTent()?.name || "Mein Zelt")}</h1></div>${panel._renderTentStrip()}</header>
+      <article class="welcome">${buddy(0,"young")}<div><h2>${previous ? "Was wächst als Nächstes?" : "Deine erste Pflanze"}</h2>
+      <p>${previous ? "Starte neu oder übernimm die Angaben aus deinem letzten Lauf." : "Ein Name und ein Begleiter reichen zum Start."}</p>
+      <div class="welcome-actions"><button class="primary" data-action="open-create">${icon("plus")} Pflanze anlegen</button>
+      ${previous ? `<button class="secondary" data-action="reuse-run" data-run-id="${e(previous.id)}">${icon("sprig")} ${e(plantName(previous))} als Vorlage</button>` :
+      `<button class="secondary" data-action="open-setup">${icon("inspect")} Sensoren einrichten</button>`}</div>
+      ${previous ? `<button class="quiet" data-action="navigate" data-screen="archive">Archiv (${panel._state.runs.length}) ${icon("arrow")}</button>` : ""}</div></article></div></div>`}
+    ${upcoming.length ? `<section class="upcoming"><h2>Wiedervorlage</h2>${upcoming.map(({entry,runs}) => `<div>
+      <button class="revisit-entry" data-action="show-event" data-entry-id="${e(entry.id)}" data-run-id="${e(runs[0]?.id || "")}" data-day="${localDay(entry.occurred_at)}">
+        ${runs[0] ? plantAvatar(panel,runs[0]) : icon("home")}
+        <span><b>${e(runs.map(plantName).join(", ") || panel._activeTent()?.name)}</b><small>${e(entry.text)}</small></span>
+      </button>${followUp(entry)}</div>`).join("")}</section>` : ""}
+    ${focus ? `<section class="week"><header><h2>${e(plantName(focus))} · 7 Tage</h2>
+      <ui-button data-part-key="report-${e(focus.id)}"><button type="button" class="quiet week-button" data-action="week" data-run-id="${e(focus.id)}">${icon("book")} Wochenrückblick</button></ui-button><button class="quiet" data-action="all-entries" data-run-id="${e(focus.id)}">Journal ${icon("arrow")}</button></header>
       ${activityWeek(focus.journal_entries,focus.id)}</section>` : ""}
   </section>`;
 }
@@ -203,9 +230,10 @@ export function album(panel, run) {
   const plan = stagePlan(run);
   return `<div class="dialog-layer"><button class="modal-backdrop" data-action="close-dialog" aria-label="Schließen"></button>
     <section class="modal collection" role="dialog" aria-modal="true" aria-label="Pflanzenalbum">
-      <header><div><span class="overline">Album · ${days} Journaltage</span><h2>${e(plantName(run))}</h2></div>${panel._dialogClose()}</header>
+      <header><div><span class="overline">Album · ${days} Journaltage</span><h2 title="${e(plantName(run))}">${e(plantName(run))}</h2></div>${panel._dialogClose()}</header>
+      <div class="album-body">
       ${!current ? `<p class="custom-stage">Eigene Phase · ${e(currentStage(run))}</p>` : ""}
-      <div class="evolution">${[["seed","Keimung"],["young","Sämling"],["leaves","Wachstum"],["bloom","Blüte"],["jar","Ernte"]].map(([key,title]) => {
+      <div class="evolution panorama">${[["seed","Keimung"],["young","Sämling"],["leaves","Wachstum"],["bloom","Blüte"],["jar","Ernte"]].map(([key,title]) => {
         const target = plan.find(stage => growthArt(stage) === key);
         const change = target && current !== key;
         const tag = change ? "button" : "div";
@@ -216,9 +244,11 @@ export function album(panel, run) {
       <div class="achievements"><h3>${icon("medal")} Abzeichen · ${earned} von ${goals.length}</h3>
       <p>Jeder Journaltag zählt einmal. Pausen kosten dich nichts.</p>
       <div>${goals.map(goal=>`<div class="achievement ${goal.earned ? "earned" : ""}">
-        ${icon(goal.glyph)}<div><b>${goal.title}</b><small>${goal.label}</small></div>
-        <strong>${goal.earned ? "✓" : `${goal.count}/${goal.goal}`}</strong>
+        ${icon(goal.glyph)}<div><b>${goal.title}</b><small>${goal.label}</small>
+          <progress max="${goal.goal}" value="${Math.min(goal.count,goal.goal)}" aria-label="${goal.title}"></progress></div>
+        <strong>${goal.earned ? icon("check") : `${goal.count}/${goal.goal}`}</strong>
       </div>`).join("")}</div></div>
+      </div>
       <footer><button class="secondary" data-action="edit-plant">Begleiter wählen</button><button class="primary" data-action="open-run" data-run-id="${e(run.id)}">Zum Lauf ${icon("arrow")}</button></footer>
     </section></div>`;
 }

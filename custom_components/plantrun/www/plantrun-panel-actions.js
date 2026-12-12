@@ -1,5 +1,5 @@
-import { dailyRound, dateTimeLocal, isArchived, plantName, stagePlan, toIso } from "./plantrun-panel-domain.js?v=0.9.0";
-import { looks, companionIndex } from "./plantrun-panel-daily.js?v=0.9.0";
+import { dailyRound, dateTimeLocal, isArchived, plantName, stagePlan, toIso } from "./plantrun-panel-domain.js?v=0.10.0";
+import { looks, companionIndex } from "./plantrun-panel-daily.js?v=0.10.0";
 
 export function preference(key, fallback) {
   try { return localStorage.getItem("plantrun." + key) || fallback; }
@@ -98,7 +98,8 @@ export const panelActions = {
         this._screen = "journal";
         break;
       case "reuse-run": {
-        const run = this._selectedRun();
+        const run = runId ? this._state.runs.find(r => r.id === runId) : this._selectedRun();
+        if (!run) return;
         const draft = this._blankCreateDraft();
         const plant = run.plant;
         draft.plant_name = plant.name;

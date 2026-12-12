@@ -444,13 +444,20 @@ export function sensorProblem(metric, id, entity) {
   const attrs = entity.attributes || {};
   if (!id.startsWith("sensor.") || (attrs.binding_id && attrs.run_id)) return "Originalsensor wählen";
   const unit = String(attrs.unit_of_measurement || "").toLowerCase().replace("µ","μ");
-  if (["unavailable","unknown",""].includes(entity.state)) return "Nicht verfügbar";
+  if (entity.state == null || ["unavailable","unknown",""].includes(String(entity.state).trim())) return "Nicht verfügbar";
   if (!Number.isFinite(Number(entity.state))) return "Kein Messwert";
-  if (!sensorUnits[metric]?.includes(unit)) return "Einheit prüfen";
   const device = attrs.device_class;
+  const name = (id + " " + (attrs.friendly_name || "")).toLowerCase();
+  if (metric === "soil_moisture") {
+    if (/battery|batterie|akku/.test(name)) return "Sensortyp prüfen";
+    if (device && !["moisture","voltage"].includes(device)) return "Sensortyp prüfen";
+    if (!["%","mv","v","adc","raw","count","counts","","ratio","cb","kpa","m³/m³","m3/m3","vwc","% vwc","%vwc"].includes(unit)) return "Einheit prüfen";
+    if (unit === "%" && (Number(entity.state) < 0 || Number(entity.state) > 100)) return "Außerhalb 0–100 %";
+    if (device === "voltage" && !["v","mv"].includes(unit)) return "Einheit prüfen";
+    if (unit !== "%") return "";
+  } else if (!sensorUnits[metric]?.includes(unit)) return "Einheit prüfen";
   if (device && device !== deviceClasses[metric]) return "Sensortyp prüfen";
   if (!device && unit === "%") {
-    const name = (id + " " + (attrs.friendly_name || "")).toLowerCase();
     if (/battery|batterie|akku/.test(name)) return "Sensortyp prüfen";
     const soil = /moisture|boden|soil|substrat/.test(name);
     if ((metric === "humidity" && soil) || (metric === "soil_moisture" && !soil && /humidity|luftfeucht/.test(name))) return "Sensortyp prüfen";
@@ -463,7 +470,7 @@ export function bindingIssue(binding, state, entities) {
   const issue = sensorProblem(binding.metric_type, id, entities[id]);
   if (issue) return issue;
   if (!["soil_moisture","conductivity"].includes(binding.metric_type)) return "";
-  if (binding.owner_type === "tent") return "Gemeinsamer Zeltwert";
+  if (binding.owner_type === "tent") return "";
   if (state.runs.filter(run => !isArchived(run) && run.bindings.some(b => !b.ended_at && entityIdFor(b) === id)).length > 1)
     return "Mehreren Pflanzen zugeordnet";
   return "";
@@ -473,13 +480,17 @@ export function bindingIssue(binding, state, entities) {
 // this exact sensor assignment and unit, so replacing a sensor starts fresh.
 export function rangeFor(binding, unit, run = null) {
   if (!binding || binding.metric_type === "energy") return null;
+  if (binding.metric_type === "soil_moisture") {
+    if (unit !== "Index" || binding.target?.unit !== "Index") return null;
+    return binding.target;
+  }
   if (binding.target != null) return binding.target.unit === unit ? binding.target : null;
   const phase = run && metricDefinition(binding.metric_type).unit === unit && targetFor(run,binding.metric_type);
   if (phase) return {...phase, unit, phase:true};
   const initial = {
     temperature:unit === "°C" ? [18,28] : unit === "°F" ? [64.4,82.4] : null,
     humidity:unit === "%" ? [40,70] : null,
-    soil_moisture:unit === "%" ? [20,65] : null,
+
   }[binding.metric_type];
   return initial ? {minimum:initial[0],maximum:initial[1],unit,initial:true} : null;
 }
@@ -492,14 +503,15 @@ export function gaugeReading(binding, entity, issue, run = null) {
     return {key:"fault",label:issue || "Kein Wert",target:null};
   }
   if (!target) {
+    if (binding?.metric_type === "soil_moisture") return {key:"plain",label:"",target:null};
     return binding?.target?.unit && binding.target.unit !== unit
       ? {key:"fault",label:"Einheit geändert",target:null}
-      : {key:"plain",label:binding?.metric_type === "energy" ? "Zählerstand" : "Ohne Ziel",target:null};
+      : {key:"plain",label:"",target:null};
   }
   const {minimum,maximum} = target;
   const span = maximum-minimum;
-  const start = unit === "%" ? 0 : Math.min(value,minimum-span*.65);
-  const end = unit === "%" ? 100 : Math.max(value,maximum+span*.65);
+  const start = ["%","Index"].includes(unit) ? 0 : Math.min(value,minimum-span*.65);
+  const end = ["%","Index"].includes(unit) ? 100 : Math.max(value,maximum+span*.65);
   const pct = x => Math.min(100,Math.max(0,100*(x-start)/(end-start)));
   const low = value < minimum;
   const high = value > maximum;
@@ -510,14 +522,141 @@ export function gaugeReading(binding, entity, issue, run = null) {
 export function gaugeSummary(gauges) {
   const issues = gauges.filter(g => g.key === "fault").length;
   const outside = gauges.filter(g => g.key === "out").length;
+  const caution = gauges.some(g=>g.key === "caution");
   const good = gauges.filter(g => g.key === "good").length;
   if (issues || outside) return {key:"out",label:[
     outside ? `${outside} außerhalb` : "",issues ? `${issues} prüfen` : "",
   ].filter(Boolean).join(" · ")};
-  return good ? {key:"good",label:`${good} von ${good} im Ziel`} : {key:"plain",label:"Keine Bewertung"};
+  if (caution) return {key:"caution",label:"Messspanne prüfen"};
+  return good ? {key:"good",label:`${good} ${good === 1 ? "Wert" : "Werte"} im Ziel`} : {key:"plain",label:"Messwerte"};
 }
 
 export function imageSource(src) {
   const name = String(src).startsWith("/media/plantrun/journal/") ? "data-photo-url" : "src";
   return `${name}="${escapeHtml(src)}"`;
+}
+
+export function probeScale(points, unit, value) {
+  if (points && points.unit !== unit) return {error:"Einheit geändert. Neu kalibrieren."};
+  if (!points || !Number.isFinite(points.dry) || !Number.isFinite(points.wet)) return {partial:!!points};
+  const {dry,wet,middle} = points;
+  const span = wet-dry;
+  if (!span) return {error:"Trocken und nass liefern denselben Wert."};
+  const mid = (middle-dry)/span;
+  if (middle != null && !(mid>0 && mid<1)) return {error:"Der Mittelwert muss zwischen trocken und nass liegen."};
+  if (!Number.isFinite(value)) return {};
+  const f = (value-dry)/span;
+  const scaled = middle == null ? f*100 : f <= mid ? 50*f/mid : 50 + 50*(f-mid)/(1-mid);
+  const clipped = f < 0 || f > 1;
+  const narrow = unit === "%" && Math.abs(span) < 5;
+  const limit = unit === "%" && (value === 0 || value === 100);
+  return {
+    index: Math.round(Math.max(0,Math.min(100,scaled))*10)/10,
+    warning:clipped ? "Außerhalb der Referenzen" : narrow ? "Sehr kleine Messspanne" : limit ? "Sensor am Messanschlag" : "",
+  };
+}
+
+export function assessSensor(binding, entity, issue, run = null) {
+  const unit = entity?.attributes?.unit_of_measurement || "";
+  if (binding.metric_type !== "soil_moisture" || issue) return gaugeReading(binding,entity,issue,run);
+  const scale = probeScale(binding.calibration,unit,Number(entity.state));
+  if (scale.error) return {...scale,key:"fault",label:scale.error,target:null};
+  if (scale.index === undefined) {
+    if (unit === "%" && Number(entity.state) === 100) return {key:"caution",label:"Am Messanschlag · Rohwert",target:null};
+    return {key:"plain",label:scale.partial ? "Ein Messpunkt fehlt" : "Rohwert",target:null};
+  }
+  const reading = gaugeReading(binding,{state:String(scale.index),attributes:{unit_of_measurement:"Index"}},"");
+  if (scale.warning) return {...scale,key:"caution",label:scale.warning,target:null};
+  return {...reading,...scale};
+}
+
+export function readingSummary(rows, start, end, unit) {
+  const values = [];
+  let interrupted = false;
+  for (const row of rows || []) {
+    const stamp = Date.parse(row.last_changed || row.last_updated);
+    if (!Number.isFinite(stamp) || stamp > end) continue;
+    const sourceUnit = row.attributes?.unit_of_measurement;
+    if (sourceUnit != null && sourceUnit !== unit) return null;
+    const value = Number(row.state);
+    if (!Number.isFinite(value) || !String(row.state ?? "").trim()) {
+      interrupted = true;
+      continue;
+    }
+    values.push({stamp,value});
+  }
+  if (!values.length) return null;
+  let min = Infinity, max = -Infinity, monotone = true;
+  for (const [i,row] of values.entries()) {
+    min = Math.min(row.value,min);
+    max = Math.max(row.value,max);
+    if (i && row.value < values[i-1].value) monotone = false;
+  }
+  const complete = !interrupted && values[0].stamp <= start && values.every((v,i)=>!i || v.stamp >= values[i-1].stamp);
+  const profile = [];
+  if (complete && end > start) {
+    let cursor = 0;
+    for (let i=0; i<=96; i++) {
+      const t=start+(end-start)*i/96;
+      while (values[cursor+1]?.stamp <= t) cursor++;
+      profile.push(values[cursor].value);
+    }
+  }
+  return {min,max,complete,profile,start,end,delta:complete && monotone && values.length>1 ? max-min : null};
+}
+
+export function weekReview(run, anchor, now = new Date()) {
+  const monday = new Date(anchor);
+  monday.setHours(0,0,0,0);
+  monday.setDate(monday.getDate() - (monday.getDay()+6)%7);
+  const day = offset => {
+    const value = new Date(monday);
+    value.setDate(value.getDate()+offset);
+    return value;
+  };
+  const inRange = (stamp, start, end) => Date.parse(stamp)>=start && Date.parse(stamp)<end && Date.parse(stamp)<=now;
+  const entries = run.journal_entries.filter(row=>inRange(row.occurred_at,monday,day(7)));
+  const photos = run.journal_entries.flatMap(entry=>(entry.attachments || [])
+    .filter(photo=>photo.url).map(photo=>({photo,entry,stamp:photo.captured_at || entry.occurred_at})))
+    .sort((a,b)=>Date.parse(b.stamp)-Date.parse(a.stamp));
+  const history = (run.stage_history || []).filter(event=>inRange(event.occurred_at,monday,day(7)));
+  const days = new Set(entries.map(row=>localDay(row.occurred_at)));
+  return {
+    monday, sunday:day(6), previous:day(-7), next:day(7), days, entries, history,
+    lastPhoto:photos.find(item=>inRange(item.stamp,day(-7),monday)),
+    photos:photos.filter(item=>inRange(item.stamp,monday,day(7))),
+    water:entries.filter(row=>row.entry_type?.toLowerCase()==="water").length,
+    start:Math.max(+monday, Date.parse(runStart(run)) || +monday),
+    end:Math.min(+now, +day(7)-1, isArchived(run) ? Date.parse(runEnd(run)) || +now : +now),
+  };
+}
+
+export function weekReadings(rows, start, end, unit) {
+  let first, last, count=0;
+  for (const row of rows || []) {
+    const time = Date.parse(row.last_changed || row.last_updated);
+    if (!Number.isFinite(time) || time < start || time > end) continue;
+    if (row.attributes?.unit_of_measurement != null && row.attributes.unit_of_measurement !== unit) return null;
+    const value = Number(row.state);
+    if (!String(row.state ?? "").trim() || !Number.isFinite(value)) continue;
+    if (last && time < last.time) return null;
+    last = {value,time};
+    first ??= last;
+    count++;
+  }
+  return count >= 2 && last.time > first.time ? {first,last,unit} : null;
+}
+
+export function comeback(runs, now = new Date()) {
+  const active = runs.filter(r=>!isArchived(r));
+  if (!active.length) return null;
+  let latest = 0;
+  for (const run of active) {
+    for (const row of [runStart(run), ...run.journal_entries.map(j=>j.occurred_at)]) {
+      const t = Date.parse(row);
+      if (t <= now && t > latest) latest=t;
+    }
+  }
+  if (!latest || +now-latest < 7*86400000) return null;
+  return {last:localDay(latest), key:active.map(r=>r.id).sort().join(".")+"-"+latest};
 }

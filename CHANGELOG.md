@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.10.0
+
+- Calibrate each soil sensor with dry and wet readings and an optional midpoint. Keep raw readings in the journal and Recorder.
+- Separate current light, power, energy counters and measured consumption in Zeltcheck.
+- Add guided plant setup, a faster journal editor and responsive layouts for long names in both worlds.
+- Compare weekly photos, stages and Recorder readings. Browse completed runs in the collection and resume after a pause.
+- Add optional Sunday notifications and Companion App visit actions for a shared inspection, photos or a single 30-minute snooze.
+- Retain the v3 data format, existing runs, photos and bindings. No new reminder is enabled by default.
+- Update through HACS or Marketplace, then restart Home Assistant. Requires Home Assistant 2024.7 or newer.
+
 ## 0.9.0
 
 - Ship Blattliga and Kleebucht with stage illustrations, albums and optional guided rounds.

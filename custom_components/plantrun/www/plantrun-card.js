@@ -187,7 +187,7 @@
           (binding) => `
             <button class="sensor" data-entity-id="${S.escapeHtml(binding.sensor_id)}" type="button">
               <span class="chip-icon ${binding.metric_type === "soil_moisture" ? "moisture" : S.escapeHtml(binding.metric_type)}">${S.icon(this._metricIcon(binding.metric_type))}</span>
-              <span><strong>${S.escapeHtml(this._metricLabel(binding.metric_type))}</strong><small>${S.escapeHtml(this._entityName(binding.sensor_id))}</small></span>
+              <span><strong>${S.escapeHtml(this._metricLabel(binding.metric_type))}</strong><small title="${S.escapeHtml(this._entityName(binding.sensor_id))}">${S.escapeHtml(this._entityName(binding.sensor_id))}</small></span>
               <b data-live-entity="${S.escapeHtml(binding.sensor_id)}">${S.escapeHtml(this._entityState(binding.sensor_id))}</b>
             </button>`
         )
@@ -220,24 +220,34 @@
       const days = S.daysBetween(this._run?.planted_date || this._run?.start_time, this._run?.end_time || new Date());
       this.shadowRoot.innerHTML = `
         <style>
-          :host { display:block; font-family:var(--primary-font-family, system-ui, sans-serif); color:var(--primary-text-color,#ecf1ec); }
-          ha-card { overflow:hidden; border-radius:24px; background:linear-gradient(145deg, color-mix(in srgb, var(--card-background-color,#1d2221) 94%, #183520), var(--card-background-color,#1d2221)); border:1px solid color-mix(in srgb, var(--divider-color,#53605a) 55%, transparent); box-shadow:0 18px 42px rgba(0,0,0,.18); }
-          .card { padding:18px; display:grid; gap:14px; }
+          :host { display:block; min-width:0; container-type:inline-size; overflow-wrap:anywhere; font-family:var(--primary-font-family, system-ui, sans-serif); color:var(--primary-text-color,#ecf1ec); }
+          * { box-sizing:border-box; }
+          ha-card { display:block;overflow:hidden; border-radius:24px; background:linear-gradient(145deg, color-mix(in srgb, var(--card-background-color,#1d2221) 94%, #183520), var(--card-background-color,#1d2221)); border:1px solid color-mix(in srgb, var(--divider-color,#53605a) 55%, transparent); box-shadow:0 18px 42px rgba(0,0,0,.18); }
+          .card { padding:18px; display:grid;grid-template-columns:minmax(0,1fr); gap:14px; }
           header { display:flex; align-items:flex-start; justify-content:space-between; gap:14px; }
           .title { min-width:0; }
-          h2 { margin:0; font-size:22px; line-height:1.05; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+          h2 { margin:0; font-size:22px; line-height:1.2; }
           p, small, .empty { color:var(--secondary-text-color,#9aa49d); }
           p { margin:6px 0 0; }
-          .progress { display:grid; place-items:center; width:58px; height:58px; border-radius:50%; font-weight:800; background:conic-gradient(var(--success-color,#31c76b) calc(var(--progress) * 1%), color-mix(in srgb, var(--divider-color,#53605a) 50%, transparent) 0); box-shadow:inset 0 0 0 6px color-mix(in srgb, var(--card-background-color,#1d2221) 92%, transparent); }
+          .progress { display:grid;flex:none; place-items:center; width:58px; height:58px; border-radius:50%; font-weight:800; background:conic-gradient(var(--success-color,#31c76b) calc(var(--progress) * 1%), color-mix(in srgb, var(--divider-color,#53605a) 50%, transparent) 0); box-shadow:inset 0 0 0 6px color-mix(in srgb, var(--card-background-color,#1d2221) 92%, transparent); }
           .stats { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; }
-          .stats div { padding:12px; border-radius:16px; background:color-mix(in srgb, var(--primary-text-color,#fff) 8%, transparent); }
+          .stats div { min-width:0;padding:12px; border-radius:16px; background:color-mix(in srgb, var(--primary-text-color,#fff) 8%, transparent); }
           .stats span { display:block; font-size:11px; text-transform:uppercase; letter-spacing:.08em; color:var(--secondary-text-color,#9aa49d); }
           .stats strong { display:block; margin-top:4px; font-size:17px; }
-          .sensors { display:grid; gap:8px; }
-          .sensor { width:100%; min-height:54px; border:1px solid color-mix(in srgb, var(--divider-color,#53605a) 48%, transparent); border-radius:17px; background:color-mix(in srgb, var(--primary-text-color,#fff) 7%, transparent); color:inherit; display:grid; grid-template-columns:38px minmax(0,1fr) auto; gap:10px; align-items:center; padding:8px 10px; text-align:left; transition:transform .16s ease, border-color .16s ease, box-shadow .16s ease; }
+          .sensors { display:grid;grid-template-columns:minmax(0,1fr); gap:8px; }
+          .sensor { width:100%; min-height:54px; border:1px solid color-mix(in srgb, var(--divider-color,#53605a) 48%, transparent); border-radius:17px; background:color-mix(in srgb, var(--primary-text-color,#fff) 7%, transparent); color:inherit; display:grid; grid-template-columns:38px minmax(0,1fr) fit-content(45%); gap:10px; align-items:center; padding:10px 12px; text-align:left; transition:transform .16s ease, border-color .16s ease, box-shadow .16s ease; }
           .sensor:hover { transform:translateY(-1px); border-color:color-mix(in srgb, var(--success-color,#31c76b) 50%, transparent); box-shadow:0 10px 24px rgba(0,0,0,.12); }
-          .sensor span:not(.chip-icon), .sensor strong, .sensor small { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; display:block; }
-          .sensor b { font-size:15px; }
+          .sensor span:not(.chip-icon),.sensor strong { min-width:0;display:block; }
+          .sensor small { display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden; }
+          .sensor b { min-width:0;text-align:right;font-size:15px; }
+          @container(max-width:390px) {
+            .card { padding:14px; }
+            .sensor { grid-template-columns:38px minmax(0,1fr);row-gap:4px; }
+            .chip-icon { grid-row:1/3; }
+            .sensor b { grid-column:2;text-align:left; }
+            .stats { grid-template-columns:repeat(2,minmax(0,1fr)); }
+            .stats .optional { grid-column:1/-1; }
+          }
           .chip-icon { display:grid; place-items:center; width:38px; height:38px; border-radius:14px; background:color-mix(in srgb, var(--success-color,#31c76b) 18%, transparent); color:var(--success-color,#31c76b); }
           .chip-icon.moisture { color:#2f84d6; background:rgba(47,132,214,.16); }
           .placeholder, .empty { min-height:120px; display:grid; place-items:center; text-align:center; padding:20px; }

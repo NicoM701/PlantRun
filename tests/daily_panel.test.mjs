@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  bindingPeriods, chartPath, chartStats, harvestEstimate, journalRows, normalizeState, recentDays,
-  gaugeReading, gaugeSummary, growthAt, growthArt, milestones, bindingIssue, sensorProblem, dailyRound, careSummary, journalKind, recordedAmount, moistureChange,
+  comeback, weekReview, weekReadings, bindingPeriods, chartPath, chartStats, harvestEstimate, journalRows, normalizeState, recentDays,
+  probeScale, assessSensor, readingSummary, gaugeReading, gaugeSummary, growthAt, growthArt, milestones, bindingIssue, sensorProblem, dailyRound, careSummary, journalKind, recordedAmount, moistureChange,
 } from "../custom_components/plantrun/www/plantrun-panel-domain.js";
 import { PlantRunApi } from "../custom_components/plantrun/www/plantrun-panel-api.js";
 
@@ -148,7 +148,7 @@ test("sensor checks separate tent readings, proxy loops and incompatible units",
   assert.ok(sensorProblem("soil_moisture","sensor.battery",entity("%","battery")));
   assert.equal(sensorProblem("conductivity",id,entity("µS/cm","conductivity")),"");
   const b={metric_type:"soil_moisture",entity_id:id,owner_type:"tent"};
-  assert.equal(bindingIssue(b,{runs:[]},{[id]:soil}),"Gemeinsamer Zeltwert");
+  assert.equal(bindingIssue(b,{runs:[]},{[id]:soil}),"");
   b.owner_type="plant";
   const state={runs:[{bindings:[b]},{bindings:[b]}]};
   assert.match(bindingIssue(b,state,{[id]:soil}),/Mehreren/);
@@ -178,4 +178,89 @@ test("a green status requires valid assigned readings, matching units and limits
   b.target={};
   assert.equal(read("25").key,"plain");
   assert.equal(gaugeSummary([read("25")]).key,"plain");
+});
+
+test("reference points support short, inverted and non-linear probe scales", () => {
+  const scale={unit:"%",dry:0,wet:23};
+  assert.equal(probeScale(scale,"%",16).index,69.6);
+  assert.equal(probeScale({...scale,middle:8},"%",8).index,50);
+  assert.equal(probeScale({...scale,middle:8},"%",4).index,25);
+  assert.equal(probeScale({...scale,middle:8},"%",15.5).index,75);
+  assert.equal(probeScale({unit:"mV",dry:2800,wet:900},"mV",1850).index,50);
+  assert.ok(probeScale(scale,"mV",4).error);
+  assert.ok(probeScale({...scale,wet:0},"%",0).error);
+  assert.ok(probeScale({...scale,middle:25},"%",5).error);
+  assert.ok(probeScale(scale,"%",28).warning);
+  assert.equal(probeScale({unit:"%",dry:0},"%",12).partial,true);
+});
+
+test("soil has no generic green default and a saturated sensor never looks healthy", () => {
+  const b={metric_type:"soil_moisture"};
+  const live=value=>({state:String(value),attributes:{unit_of_measurement:"%"}});
+  const read=value=>assessSensor(b,live(value),"");
+  assert.equal(read(45).key,"plain");
+  assert.equal(read(100).key,"caution");
+  b.calibration={dry:0,wet:23,unit:"%"};
+  b.target={unit:"Index",minimum:40,maximum:75};
+  assert.equal(read(16).key,"good");
+  assert.equal(read(20).key,"out");
+  assert.equal(read(30).key,"caution");
+  b.calibration={dry:99,wet:100,unit:"%"};
+  assert.equal(read(99.5).key,"caution");
+  assert.equal(read(100).key,"caution");
+  assert.equal(sensorProblem("soil_moisture","sensor.probe",{state:"3100",attributes:{unit_of_measurement:"mV",device_class:"voltage"}}),"");
+  assert.equal(sensorProblem("soil_moisture","sensor.probe",{state:"123",attributes:{}}),"");
+  assert.ok(sensorProblem("soil_moisture","sensor.air",{state:"22",attributes:{unit_of_measurement:"°C"}}));
+});
+
+test("energy deltas require an uninterrupted period, known unit and no counter reset", () => {
+  const sample=(n,i)=>({state:n,last_changed:new Date(i*1000).toISOString(),attributes:{unit_of_measurement:"kWh"}});
+  const delta=(numbers)=>readingSummary(numbers.map(sample),0,10000,"kWh")?.delta;
+  assert.equal(delta([4,6,9]),5);
+  assert.equal(delta([5,1,7]),null);
+  assert.equal(delta([5,"unavailable",9]),null);
+  assert.equal(delta([7]),null);
+  assert.equal(readingSummary([sample(4,1),sample(5,2)],0,10000,"kWh").delta,null);
+  assert.equal(readingSummary([sample(4,0)],0,10000,"Wh"),null);
+});
+
+test("calendar weeks include Sunday, skip future entries and select photos by capture time", () => {
+  const now=new Date("2026-03-29T19:00:00");
+  const run={planted_at:"2026-02-01T10:00",journal_entries:[
+    {entry_type:"Water", occurred_at:"2026-03-23T00:00",attachments:[
+      {url:"old",captured_at:"2026-03-22T23:59"}, {url:"current",captured_at:"2026-03-23T08:00"}]},
+    {occurred_at:"2026-03-29T18:00"},{occurred_at:"2026-03-29T19:01"},{occurred_at:"2026-03-22T23:59"}
+  ],stage_history:[{to_stage:"Seedling",occurred_at:"2026-03-26T12:00"}]};
+  const week=weekReview(run,now,now);
+  assert.equal(week.monday.getDate(),23);
+  assert.equal(week.next.getDate(),30);
+  assert.equal(week.next.getHours(),0);
+  assert.equal(week.days.size,2);
+  assert.equal(week.water,1);
+  assert.equal(week.entries.length,2);
+  assert.equal(week.history.length,1);
+  assert.equal(week.photos[0].photo.url,"current");
+  assert.equal(week.lastPhoto.photo.url,"old");
+});
+
+test("weekly comparisons require two real readings in the same assignment and unit",()=>{
+  const start=Date.parse("2026-04-01T10:00Z");
+  const row=(minutes,state,unit="°C")=>({last_changed:new Date(start+minutes*60000).toISOString(),
+    state,attributes:{unit_of_measurement:unit}});
+  const values=[row(-1,30),row(0,0),row(1,"unknown"),row(2,18),row(10,30)];
+  const result=weekReadings(values,start,start+180000,"°C");
+  assert.equal(result.first.value,0);
+  assert.equal(result.last.value,18);
+  assert.equal(weekReadings(values,start+60000,start+180000,"°C"),null);
+  assert.equal(weekReadings([...values,row(3,68,"°F")],start,start+180000,"°C"),null);
+});
+
+test("return invitation ignores archived and future records and resets with a real entry",()=>{
+  const now=new Date("2026-05-01T12:00Z");
+  const run={id:"a",planted_at:"2026-04-23T12:00Z",journal_entries:[{occurred_at:"2026-05-02T10:00Z"}]};
+  assert.equal(comeback([],now),null);
+  assert.equal(comeback([{...run,status:"archived"}],now),null);
+  assert.ok(comeback([run],now));
+  run.journal_entries.push({occurred_at:"2026-04-26T12:00Z"});
+  assert.equal(comeback([run],now),null);
 });

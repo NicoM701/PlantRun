@@ -1,10 +1,12 @@
-import { setupActions } from "./plantrun-panel-setup.js?v=0.9.0";
-import { panelActions, preference, remember, themeFor } from "./plantrun-panel-actions.js?v=0.9.0";
-import { looks } from "./plantrun-panel-daily.js?v=0.9.0";
-import { PlantRunApi } from "./plantrun-panel-api.js?v=0.9.0";
-import { createPanelDialogMethods } from "./plantrun-panel-dialogs.js?v=0.9.0";
+import { memoryActions } from "./plantrun-panel-memories.js?v=0.10.0";
+import { morph } from "./plantrun-vendor.js?v=0.10.0";
+import { setupActions, weeklyBlocked } from "./plantrun-panel-setup.js?v=0.10.0";
+import { panelActions, preference, remember, themeFor } from "./plantrun-panel-actions.js?v=0.10.0";
+import { looks } from "./plantrun-panel-daily.js?v=0.10.0";
+import { PlantRunApi } from "./plantrun-panel-api.js?v=0.10.0";
+import { createPanelDialogMethods } from "./plantrun-panel-dialogs.js?v=0.10.0";
 import {
-  bindingPeriods, escapeHtml, localDay, stageLabel, METRICS, sensorProblem, milestones,
+  bindingPeriods, dailyRound, escapeHtml, localDay, stageLabel, METRICS, sensorProblem, milestones,
   bindingsFor,
   dateTimeLocal,
   entityIdFor,
@@ -12,9 +14,9 @@ import {
   normalizeState,
   runName,
   toIso,
-} from "./plantrun-panel-domain.js?v=0.9.0";
-import { panelStyles } from "./plantrun-panel-styles.js?v=0.9.0";
-import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
+} from "./plantrun-panel-domain.js?v=0.10.0";
+import { panelStyles } from "./plantrun-panel-styles.js?v=0.10.0";
+import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.10.0";
 
 (() => {
   const TAG = "plantrun-dashboard-panel";
@@ -27,6 +29,9 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
     constructor() {
       super();
       this.attachShadow({ mode: "open" });
+      const styles = document.createElement("style");
+      styles.textContent = panelStyles;
+      this.shadowRoot.append(styles);
       this._hass = null;
       this._api = new PlantRunApi();
       this._photoCache = new Map();
@@ -77,6 +82,12 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
       this._deleteRunId = "";
       this._deleteConfirmation = "";
       this._deleteJournalDraft = null;
+      this._boundResume = () => {
+        if (!document.hidden && this._loaded && !this._loading) this._syncJournal();
+      };
+      this._boundLink = () => {
+        if (this._loaded && !this._loading && /[?&](week|photo|round)=/.test(location.search)) this._syncJournal();
+      };
       this._boundClick = (event) => this._handleClick(event);
       this._boundInput = (event) => this._handleInput(event);
       this._boundChange = (event) => this._handleChange(event);
@@ -89,16 +100,49 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
       const previous = this._hass;
       this._hass = value;
       this._api.setHass(value);
+      if (this.isConnected && previous?.connection !== value?.connection) this._listenJournal();
       if (!this._loaded) {
         this._loaded = true;
         this._loadState();
-      } else if (this.isConnected && (!this.shadowRoot.querySelector('[role="dialog"]') || (this._setupOpen && this._setupTab === "meters"))) {
+      } else if (this.isConnected && (!this.shadowRoot.querySelector('[role="dialog"]') || (this._setupOpen && ["meters","probes"].includes(this._setupTab)))) {
         const bindings = [...this._state.tents, ...this._state.runs].flatMap(owner => owner.bindings);
         if (bindings.some(b => previous?.states?.[entityIdFor(b)] !== value?.states?.[entityIdFor(b)])) this.render();
       }
     }
 
+    _listenJournal() {
+      this._stopJournal?.();
+      this._stopJournal = null;
+      const connection = this._hass?.connection;
+      if (!connection?.subscribeEvents) return;
+      const subscription = this._journalSubscription = {};
+      connection.subscribeEvents(()=>this._syncJournal(),"plantrun_journal_updated").then(stop=>{
+        if (!this.isConnected || subscription !== this._journalSubscription) stop();
+        else this._stopJournal=stop;
+      }).catch(()=>{ /* Refresh on resume if HA does not grant event access. */ });
+    }
+
+    async _syncJournal() {
+      if (!this.isConnected || this._busy || this._loading) return;
+      if (this.shadowRoot.querySelector('[role="dialog"]')) {
+        this._deferredSync = true;
+        return;
+      }
+      const request = this._syncRequest = {};
+      try {
+        const response = await this._api.getState();
+        if (!this.isConnected || this._busy || request!==this._syncRequest) return;
+        this._applyState(response);
+        if (!this.shadowRoot.querySelector('[role="dialog"]')) this._consumeLink();
+        this.render();
+      } catch { /* Keep the last known state when reconnecting. */ }
+    }
+
     connectedCallback() {
+      this._listenJournal();
+      document.addEventListener("visibilitychange",this._boundResume);
+      window.addEventListener("location-changed",this._boundLink);
+      window.addEventListener("popstate",this._boundLink);
       this._minute = window.setInterval(() => {
         if (this.isConnected && !this.shadowRoot.querySelector('[role="dialog"]') && this._screen === "overview") this.render();
       }, 60000);
@@ -112,7 +156,13 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
     }
 
     disconnectedCallback() {
+      this._stopJournal?.();
+      this._stopJournal = this._journalSubscription = this._syncRequest = this._weekRequest = null;
+      document.removeEventListener("visibilitychange",this._boundResume);
+      window.removeEventListener("location-changed",this._boundLink);
+      window.removeEventListener("popstate",this._boundLink);
       this._photoObserver.disconnect();
+      this._checkRequest = null;
       this._photoCache.clear();
       window.clearInterval(this._minute);
       window.clearTimeout(this._toastTimer);
@@ -132,6 +182,7 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
     _blankCreateDraft() {
       return {
         plant_name: "",
+        companion: this._state.plants.length % 4,
         nickname: "",
         strain: "",
         breeder: "",
@@ -223,12 +274,8 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
       this.render();
       try {
         this._applyState(await this._api.getState());
-        const url = new URL(window.location.href);
-        if (url.searchParams.get("round") === "1") {
-          this._handleDailyAction({action:"start-round"});
-          url.searchParams.delete("round");
-          window.history.replaceState(window.history.state,"",url);
-        }
+        this._loading=false;
+        this._consumeLink();
       } catch (error) {
         this._error = error?.message || "Home Assistant hat keinen PlantRun-Zustand geliefert.";
       } finally {
@@ -237,7 +284,26 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
       }
     }
 
+    _consumeLink() {
+      const url = new URL(window.location.href);
+      const query = url.searchParams;
+      const week = query.get("week"), photo = query.get("photo")==="1";
+      if (!week && !photo && query.get("round")!=="1") return;
+      for (const key of ["week","photo","round"]) query.delete(key);
+      window.history.replaceState(window.history.state,"",url);
+      this._screen="overview";
+      const active = this._state.runs.filter(run=>!isArchived(run));
+      if (week) return this._openWeek(active[0]?.id,week);
+      if (!active.length) return;
+      if (!photo) return this._handleDailyAction({action:"start-round"});
+      this._roundDay = "";
+      const run = dailyRound(active).pending[0] || active[0];
+      this._selectedRunId = run.id;
+      this._openJournalEditor(run.id,null,"photo");
+    }
+
     _applyState(response) {
+      this._syncRequest = null;
       this._state = normalizeState(response);
       if (!this._state.runs.some((run) => run.id === this._selectedRunId)) {
         this._selectedRunId = this._state.runs.find((run) => !isArchived(run))?.id || this._state.runs[0]?.id || "";
@@ -246,9 +312,11 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
 
     async _command(command, payload, successMessage = "Gespeichert") {
       if (this._busy) return null;
+      this._syncRequest = null;
       this._prepareSound();
       clearTimeout(this._toastTimer);
       this._undo = null;
+      this._reaction = null;
       this._toast = "";
       this._busy = true;
       this._dialogError = "";
@@ -262,6 +330,9 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
         const previousGoals = before && milestones(before).goals;
         const earned = previousGoals && after ? milestones(after).goals.find((goal,i) =>
           goal.earned && !previousGoals[i].earned) : null;
+        if (after && ["create_journal_entry","quick_journal_entry","change_stage"].includes(command)) {
+          this._reaction = {id:runId, badge:earned, key:performance.now()};
+        }
         this._toast = earned ? `${successMessage} · Abzeichen „${earned.title}“` : successMessage;
         try { this._chime(); } catch { /* Saving already succeeded. */ }
         return response;
@@ -275,6 +346,7 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
         this._toastTimer = window.setTimeout(() => {
           this._toast = "";
           this._undo = null;
+          this._reaction = null;
           this.shadowRoot.querySelector(".toast")?.remove();
         }, command === "quick_journal_entry" ? 8500 : 3600);
         this.render();
@@ -292,14 +364,18 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
     }
 
     _sensorOptions(metric, selected = "") {
-      return Object.entries(this._hass?.states || {})
-        .filter(([id,state]) => id === selected || !sensorProblem(metric,id,state))
-        .sort(([a],[b]) => a.localeCompare(b))
-        .map(([id,state]) => {
-          const label = state.attributes?.friendly_name || id;
-          const live = this._entityDisplay(id).value;
-          return `<option value="${this._escape(id)}" ${id === selected ? "selected" : ""}>${this._escape(label)} · ${this._escape(live)}</option>`;
-        }).join("");
+      const preferred = [], other = [];
+      for (const [id,state] of Object.entries(this._hass?.states || {})) {
+        if (id !== selected && sensorProblem(metric,id,state)) continue;
+        const attrs = state.attributes || {};
+        const label = attrs.friendly_name || id;
+        const live = this._entityDisplay(id).value;
+        const raw = metric === "soil_moisture" && attrs.device_class !== "moisture" &&
+          !/moisture|boden|soil|substrat|feucht|vwc|tensio|probe/i.test(id+" "+label);
+        (raw ? other : preferred).push(`<option value="${this._escape(id)}" ${id === selected ? "selected" : ""}>${this._escape(label)} · ${this._escape(live)}</option>`);
+      }
+      return preferred.sort().join("") + (other.length
+        ? `<optgroup label="Weitere Rohsignale · Zuordnung prüfen">${other.sort().join("")}</optgroup>` : "");
     }
 
     _escape(value) {
@@ -346,10 +422,10 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
       this._cultivarPreview = null;
       this._dialogError = "";
       this.render();
-      window.requestAnimationFrame(() => this.shadowRoot.querySelector("[data-cultivar-search]")?.focus());
+      window.requestAnimationFrame(() => this.shadowRoot.querySelector('[data-create-field="plant_name"]')?.focus({preventScroll:true}));
     }
 
-    _openJournalEditor(runId, entry = null) {
+    _openJournalEditor(runId, entry = null, mode = "") {
       const fallbackRunId = runId || this._selectedRunId || this._state.runs.find((run) => !isArchived(run))?.id || this._state.runs[0]?.id || "";
       this._toast = "";
       this._undo = null;
@@ -374,13 +450,29 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
       if (!entry && this._screen === "journal" && ["inspect","water"].includes(this._journalTypeFilter)) {
         this._journalDraft.entry_type = this._journalTypeFilter;
       }
+      let focus = '[data-journal-field="text"]';
+      if (mode === "photo") {
+        this._journalDraft.photoFirst = true;
+        focus = "[data-journal-files]";
+      } else if (mode === "backfill") {
+        const yesterday = new Date();
+        yesterday.setDate(yesterday.getDate()-1);
+        this._journalDraft.occurred_at = dateTimeLocal(yesterday);
+        this._journalDraft.backfill = true;
+        focus = "[data-journal-occurred-at]";
+      }
       this._journalEditorOpen = true;
       this.render();
-      window.requestAnimationFrame(() => this.shadowRoot.querySelector("[data-journal-field=\"text\"]")?.focus());
+      this.shadowRoot.querySelector(focus)?.focus({preventScroll:true});
     }
 
     _openBindingEditor(runId = this._selectedRunId) {
       this._bindingDraft = this._blankBindingDraft(runId);
+      const run = this._state.runs.find(r => r.id === runId);
+      const metric = this._selectedMetric || "soil_moisture";
+      const current = bindingPeriods(run,this._activeTent(),metric).find(b=>!b.ended_at);
+      this._bindingDraft.metric_type = metric;
+      this._bindingDraft.owner_type = current?.owner_type || (run ? "plant" : "tent");
       this._bindingEditorOpen = true;
       this._dialogError = "";
       this.render();
@@ -390,6 +482,8 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
       if (this._busy || this._journalFileBusy) return;
       this._setupOpen = false;
       this._doorRequest = null;
+      this._checkRequest = null;
+      this._recent = null;
       this._albumOpen = false;
       this._looksOpen = false;
       this._plan = null;
@@ -407,6 +501,10 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
       this._deleteJournalDraft = null;
       this._dialogError = "";
       this.render();
+      if (this._deferredSync) {
+        this._deferredSync = false;
+        this._syncJournal();
+      }
     }
 
     _handleClick(event) {
@@ -415,9 +513,33 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
       event.preventDefault();
       if (this._busy) return;
       const name = action.dataset.action;
-      if (name === "open-setup" || name === "open-reminders") {
+      if (name === "souvenir") {
+        const card = this.shadowRoot.querySelector(`[data-card="${CSS.escape(action.dataset.runId)}"] .keepsake`);
+        card?.focus({preventScroll:true});
+        card?.scrollIntoView({block:"start",behavior:matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth"});
+      } else if (name === "week") {
+        this._openWeek(action.dataset.runId,action.dataset.day);
+      } else if (name === "week-back") {
+        this._weekRequest = null;
+        this._screen = this._weekFrom || "overview";
+        if (this._screen==="run") {
+          this._period=0;
+          this._loadMetricHistory();
+        } else this.render();
+      } else if (name === "continue-today") {
+        this._continueToday();
+      } else if (name === "catch-up") {
+        this._catchUp();
+      } else if (name === "open-setup" || name === "open-reminders") {
         this._openSetup();
         if (name === "open-reminders") this._setupPage("door");
+      } else if (name === "show-zone") {
+        this._zoneId = action.dataset.runId;
+        this._setupNotice = "";
+        this._probeId = "";
+        this._setupPage("meters");
+      } else if (name === "probe-action") {
+        this._probeAction(action.dataset);
       } else if (name === "setup-tab") {
         this._setupPage(action.dataset.tab);
       } else if (name === "reset-limit") {
@@ -429,6 +551,8 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
       } else if (name === "manage-sources") {
         this._setupOpen = false;
         this._doorRequest = null;
+        this._checkRequest = null;
+        this._recent = null;
         this._bindingDraft = this._blankBindingDraft(action.dataset.runId);
         this._bindingDraft.owner_type = action.dataset.entryType;
         if (action.dataset.entryType === "tent") this._bindingDraft.metric_type = "temperature";
@@ -462,6 +586,17 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
         this._openCreate();
       } else if (name === "close-dialog" || name === "close-journal-editor") {
         this._closeDialogs();
+      } else if (name === "create-buddy") {
+        this._createDraft.companion = Number(action.dataset.index);
+        this.render();
+      } else if (name === "choose-start") {
+        if (!this._createDraft.stage_plan.includes(action.dataset.stage)) return;
+        this._createDraft.initial_stage = action.dataset.stage;
+        this.render();
+      } else if (name === "edit-step") {
+        this._createStep = Number(action.dataset.step);
+        this._dialogError = "";
+        this.render();
       } else if (name === "create-next") {
         this._advanceCreate();
       } else if (name === "create-back") {
@@ -551,6 +686,8 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
       } else if (target.dataset.rule && this._doorDraft) {
         this._doorDraft[target.dataset.rule] = target.type === "checkbox" ? target.checked :
           target.type === "number" ? (target.value === "" ? null : Number(target.value)) : target.value;
+        const warning = this.shadowRoot.querySelector("[data-quiet-warning]");
+        if (warning) warning.hidden = !weeklyBlocked(this._doorDraft);
       } else if (target.dataset.plantField) {
         this._plantDraft[target.dataset.plantField] = target.value;
       } else if (target.dataset.outcome) {
@@ -559,10 +696,7 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
         this._newStage = target.value;
       } else if (target.dataset.createField) {
         this._createDraft[target.dataset.createField] = target.value;
-        if (target.dataset.createField === "initial_stage") {
-          if (!this._createDraft.stage_plan.includes(target.value)) this._createDraft.stage_plan.push(target.value);
-          this.render();
-        }
+
         if (["strain", "breeder"].includes(target.dataset.createField)) {
           if (this._createDraft.selected_cultivar || this._createDraft.copiedDuration) {
             this._createDraft.duration = this._blankCreateDraft().duration;
@@ -591,7 +725,18 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
 
     _handleChange(event) {
       const target = event.target;
-      if (target.dataset.rule === "enabled") {
+      if (target.hasAttribute("data-week-run")) {
+        this._openWeek(target.value,localDay(this._weekAnchor));
+      } else if (target.hasAttribute("data-check-zone")) {
+        this._zoneId = target.value;
+        this._setupNotice = "";
+        this._probeId = "";
+        this._setupPage(this._setupTab);
+      } else if (target.hasAttribute("data-probe-choice")) {
+        this._probeId = target.value;
+        this._dialogError = "";
+        this.render();
+      } else if (["enabled","weekly","target"].includes(target.dataset.rule)) {
         this.render();
       } else if (target.hasAttribute("data-period")) {
         this._period = Number(target.value);
@@ -609,6 +754,7 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
         this._createDraft.stage_plan = target.checked
           ? [...new Set([...this._createDraft.stage_plan, stage])]
           : this._createDraft.stage_plan.filter((item) => item !== stage);
+        this.render();
       } else if (target.dataset.createBindingMetric !== undefined) {
         const binding = this._createDraft.bindings[Number(target.dataset.createBindingMetric)];
         binding.metric_type = target.value;
@@ -620,7 +766,8 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
         this._createDraft.bindings[Number(target.dataset.createBindingOwner)].owner_type = target.value;
       } else if (target.dataset.bindingField) {
         this._bindingDraft[target.dataset.bindingField] = target.value;
-        if (target.dataset.bindingField === "metric_type") this._bindingDraft.entity_id = "";
+        if (target.dataset.bindingField !== "entity_id") this._bindingDraft.entity_id = "";
+        this._dialogError = "";
         this.render();
       } else if (target.dataset.journalFilter === "plant") {
         this._journalPlantFilter = target.value;
@@ -648,6 +795,10 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
         event.preventDefault();
         this._closeDialogs();
       }
+      if (event.key === "Enter" && !event.isComposing && event.target.dataset.createField === "plant_name") {
+        event.preventDefault();
+        this._advanceCreate();
+      }
       if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && this._journalEditorOpen) {
         event.preventDefault();
         this._saveJournalEntry();
@@ -658,11 +809,7 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
       if (this._createStep === 1) {
         const draft = this._createDraft;
         draft.plant_name = draft.plant_name.trim() || draft.strain.trim() || draft.nickname.trim();
-        if (!draft.planted_at) {
-          this._dialogError = "Wähle einen Pflanzzeitpunkt.";
-          this.render();
-          return;
-        }
+
       }
       if (this._createStep === 1 && !this._createDraft.plant_name.trim()) {
         this._dialogError = "Gib der Pflanze einen Namen.";
@@ -670,6 +817,11 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
         return;
       }
       if (this._createStep === 2) {
+        if (!this._createDraft.planted_at) {
+          this._dialogError = "Wähle einen Pflanzzeitpunkt.";
+          this.render();
+          return;
+        }
         const { duration, strain } = this._createDraft;
         const problem = this._createDraft.bindings.map(binding => this._sourceError(binding)).find(Boolean);
         if (problem) {
@@ -778,6 +930,7 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
         run_name: name,
         friendly_name: draft.nickname || draft.plant_name,
         plant_name: draft.plant_name.trim(),
+        companion: draft.companion,
         nickname: draft.nickname.trim() || null,
         strain: draft.strain.trim() || null,
         breeder: draft.breeder.trim() || null,
@@ -852,7 +1005,7 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
         text,
         occurred_at: draft.originalTime && dateTimeLocal(draft.originalTime) === draft.occurred_at ? draft.originalTime : toIso(draft.occurred_at),
         details,
-        sensor_snapshot: draft.entry_id ? draft.sensor_snapshot : this._sensorSnapshot(run),
+        sensor_snapshot: draft.entry_id ? draft.sensor_snapshot : draft.backfill ? {} : this._sensorSnapshot(run),
         attachments: (draft.attachments || []).map(({ preview, data, ...attachment }) => ({
           ...attachment,
           ...(data ? { data } : {}),
@@ -860,6 +1013,8 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
       }, draft.entry_id ? "Eintrag aktualisiert" : "Eintrag gespeichert");
       if (!response) return;
       this._journalEditorOpen = false;
+      if (draft.photoFirst || draft.backfill) this._selectedRunId = draft.run_id;
+      if (draft.backfill) this._continueToday();
       if (!draft.entry_id && this._screen === "overview") this._advanceRound(draft.run_id);
       if (this._screen === "journal") {
         this._openEntry = draft.entry_id || "";
@@ -1087,8 +1242,16 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
       const root = this.shadowRoot;
       const scrollables = "main,.modal,.drawer-body,.photos>div,.selector,.filmstrip";
       const positions = [...root.querySelectorAll(scrollables)].map(el => [el.scrollTop, el.scrollLeft]);
-      const open = [...root.querySelectorAll("details")].map(el => el.open);
+
+      const dialogName = el => el?.getAttribute("aria-label") || el?.getAttribute("aria-labelledby");
       const oldDialog = root.querySelector('[role="dialog"]');
+      const oldName = dialogName(oldDialog);
+      const oldBox = oldDialog?.getBoundingClientRect();
+      const entry = this._screen === "journal" && root.activeElement?.closest(".journal-entry");
+      const oldEntryHeight = entry?.offsetHeight;
+      if (this._resizeMotion?.playState === "running") this._resizeMotion.cancel();
+      const lastTab = this._renderedTab;
+      this._renderedTab = this._setupTab;
       const active = root.activeElement;
       const attrs = active && [...active.attributes].filter(attr => attr.name.startsWith("data-"));
       const selector = attrs?.map(attr => `[${attr.name}="${CSS.escape(attr.value)}"]`).join("");
@@ -1098,22 +1261,64 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
       const sameStep = this._renderedStep === this._createStep;
       this._renderedStep = this._createStep;
       this._renderedScreen = this._screen;
-      root.innerHTML = `<style>${panelStyles}</style>${this._renderShell()}`;
+      const template = document.createElement("template");
+      template.innerHTML = this._renderShell();
+      const next = template.content.firstElementChild;
+      const app = root.querySelector(".app");
+      if (app) {
+        morph(app,next,{
+          getNodeKey: el => el.dataset?.partKey || el.id || undefined,
+          onBeforeElUpdated(from,to) {
+            // Preserve focus, SDK bookkeeping, open disclosures and decoded photos.
+            if (from.localName === "pr-tab-list") return false;
+            if (from.localName === "pr-tab-panel" || from.localName === "pr-tabs") {
+              for (const attr of from.attributes) {
+                if (!to.hasAttribute(attr.name)) to.setAttribute(attr.name,attr.value);
+              }
+            }
+            if (from.localName === "ui-field" && from.dataset.point && from.dataset.point === to.dataset.point) return false;
+            if (from.localName === "ui-button") return false;
+            if (from.localName === "details" && from.open) to.open = true;
+            if (from.localName === "img" && from.dataset.photoUrl && from.dataset.photoUrl === to.dataset.photoUrl && from.src) to.src = from.src;
+            if (from.localName === "input" && from.type === "file") return false;
+            if (from.isEqualNode(to) && !["input","select","textarea","option"].includes(from.localName)) return false;
+            return true;
+          },
+        });
+      } else root.append(next);
       this._photoObserver.disconnect();
-      root.querySelectorAll("img[data-photo-url]").forEach(img=>this._photoObserver.observe(img));
+      root.querySelectorAll("img[data-photo-url]:not([src])").forEach(img=>this._photoObserver.observe(img));
       const dialog = root.querySelector('[role="dialog"]');
-      const dialogName = el => el?.getAttribute("aria-label") || el?.getAttribute("aria-labelledby");
-      const sameDialog = dialogName(oldDialog) === dialogName(dialog);
+      const sameDialog = oldName === dialogName(dialog);
+      if (this._setupOpen) this._wireSetup();
+      const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (oldBox && dialog && !reduce && !dialog.classList.contains("setup-modal")) {
+        const height = dialog.getBoundingClientRect().height;
+        if (Math.abs(oldBox.height - height) > 2) {
+          this._resizeMotion?.cancel();
+          this._resizeMotion = dialog.animate([{height:oldBox.height+"px"},{height:height+"px"}],
+            {duration:180,easing:"ease-out"});
+        }
+      }
+      if (entry?.isConnected && !reduce && Math.abs(entry.offsetHeight-oldEntryHeight)>2) {
+        entry.animate([{height:oldEntryHeight+"px",overflow:"clip"},{height:entry.offsetHeight+"px",overflow:"clip"}],
+          {duration:170,easing:"ease-out"});
+      }
+      if (this._setupOpen && lastTab !== this._setupTab && !reduce) {
+        dialog.querySelector(".setup-form")?.animate([{opacity:0.5},{opacity:1}],{duration:130});
+      }
       if (dialog) {
         for (const el of root.querySelectorAll(".page-frame,.mobile-nav,.toast")) el.inert = true;
         if (this._busy) dialog.inert = true;
       }
       if (sameScreen) {
-        if (sameStep && sameDialog) root.querySelectorAll("details").forEach((el,i) => el.open = !!open[i]);
+
         root.querySelectorAll(scrollables).forEach((el,i) => {
           if (positions[i] && ((sameStep && sameDialog) || i === 0)) [el.scrollTop, el.scrollLeft] = positions[i];
         });
       }
+      if (!sameScreen) root.querySelector("main").scrollTop = 0;
+      if (!sameStep) root.querySelector(".create-body")?.scrollTo(0,0);
       if (this._screen === "overview") {
         const selected = root.querySelector(".selector [aria-pressed=true]");
         if (selected) {
@@ -1135,13 +1340,14 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
       }
       if (dialog && !oldDialog) this._returnFocus = selector;
       const match = sameScreen && (oldDialog && !dialog ? this._returnFocus : selector);
-      let target = match ? (dialog || root).querySelector(match) : null;
+      let target = active?.isConnected && sameScreen && sameDialog ? active :
+        match ? (dialog || root).querySelector(match) : null;
       if (dialog && (!sameDialog || !target || target.disabled)) {
         target = dialog.querySelector("button:not(:disabled)");
       }
       if (target && !target.disabled) {
-        target.focus({preventScroll:true});
-        if (start != null && target.tagName === active.tagName && target.selectionStart != null) {
+        if (target !== root.activeElement) target.focus({preventScroll:true});
+        if (target !== active && start != null && target.tagName === active.tagName && target.selectionStart != null) {
           target.setSelectionRange(start, end);
         }
       }
@@ -1151,6 +1357,7 @@ import { createPanelViewMethods } from "./plantrun-panel-views.js?v=0.9.0";
   Object.assign(
     PlantRunDashboardPanel.prototype,
     setupActions,
+    memoryActions,
     panelActions,
     createPanelViewMethods(),
     createPanelDialogMethods(),

@@ -365,6 +365,13 @@ class TestDynamicBindingEntities(unittest.TestCase):
         self.assertIsNone(getattr(proxy, "_attr_device_class", None))
         self.assertEqual(proxy._attr_state_class, "measurement")
 
+    def test_raw_probe_does_not_invent_percentage_units(self):
+        for unit,device in [(None,None),("mV","voltage"),("ADC",None)]:
+            proxy = _build_proxy_sensor("soil_moisture","sensor.probe")
+            proxy._apply_source_metadata({"unit_of_measurement":unit,"device_class":device})
+            self.assertEqual(proxy._attr_native_unit_of_measurement,unit)
+            self.assertEqual(proxy._attr_device_class,device)
+
     def test_light_metadata_preserves_source_device_class_when_present(self) -> None:
         proxy = _build_proxy_sensor("light", "sensor.light_source")
         proxy._apply_source_metadata(

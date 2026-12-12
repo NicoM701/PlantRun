@@ -2,11 +2,33 @@
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-41BDF5.svg?style=for-the-badge)](https://github.com/hacs/integration)
 
-PlantRun is a Home Assistant custom integration for tracking cultivation runs end to end.
+PlantRun is a Home Assistant plant journal. Follow individual plants, save photos and compare observations with your existing sensor history.
 
-Version 0.9.0 is the current release. The built-in sidebar includes two
-illustrated views, a compact environmental overview, a daily round, a Journal
-and an Archive. Existing v3 data is retained.
+Version 0.10.0 is the current release. The sidebar is in German. The integration setup is in English.
+
+[![Add PlantRun to HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=NicoM701&repository=PlantRun&category=integration)
+
+## Installation and updates
+
+1. Use Home Assistant 2024.7 or newer and HACS or the community Marketplace.
+2. Add `https://github.com/NicoM701/PlantRun` as a custom repository of type **Integration**.
+3. Download PlantRun and restart Home Assistant.
+4. For a first installation, go to **Settings → Devices & services → Add integration** and search for **PlantRun**. Open PlantRun in the sidebar.
+5. Choose **Neue Pflanze** to start a run. Sensors and reminders are optional.
+
+For upgrades, back up your Home Assistant configuration first. Update the existing integration and restart Home Assistant. Leave its configuration entry in place. If the panel still shows an older version, reload the page. Right-click the PlantRun logo to check the loaded version.
+
+## Two views of the same journal
+
+| Blattliga | Kleebucht |
+| --- | --- |
+| ![PlantRun with two plants and quick journal controls](docs/images/blattliga-0.10.0.png) | ![PlantRun with the same example plants in the island garden](docs/images/kleebucht-0.10.0.png) |
+
+Both screenshots use simulated data.
+
+## Data and privacy
+
+PlantRun stores its journal, assignments and uploaded photos on your Home Assistant system. Sensor history stays in the Home Assistant Recorder. Access to the panel and journal is shared within the instance. Use a trusted household instance. The optional SeedFinder search sends the search terms to the provider. Remote cultivar images can cause browser requests to their host. Reminders use only the destination configured by a Home Assistant administrator. PlantRun does not control any devices.
 
 ### Daily panel
 
@@ -37,8 +59,7 @@ derived from journal days, photos and recorded stages, with no streak penalty.
 
 Select the meter strip to open **Zeltcheck**. Change the look in place,
 inspect sensor assignments and select **Ziele** to customize a sensor's
-range. The initial display ranges are 18–28 °C, 40–70% air humidity and
-20–65% soil moisture. They are editable visual defaults. Clear both limits to
+range. The initial display ranges for temperature and air humidity are 18–28 °C and 40–70%. They are editable visual defaults. Clear both limits to
 disable an assessment. Other readings start neutral. Cumulative energy
 remains a counter. The green segment shows the selected interval, and the
 marker shows the current value. The summary distinguishes out-of-range,
@@ -51,9 +72,36 @@ are 30 seconds open, 5 minutes after closing, a 3-hour cooldown and quiet hours
 from 22:00 to 08:00 in the HA time zone. A new opening resets the delay.
 Unknown states, reloads and restarts cancel pending visits. Last notification
 time and settings persist in a separate HA Store per config entry.
-A visit produces no journal entry. Notifications are skipped when a new entry
-was made during the visit or all active plants already have an entry today.
-The link opens the round at `/plantrun-dashboard?round=1`.
+Opening the tent alone creates no entry. PlantRun skips the notification if a
+new entry was made during the visit or all active plants have an entry today.
+The message opens the round at `/plantrun-dashboard?round=1`. A Companion App
+notification also offers three actions.
+
+- **Geprüft** records one shared inspection for the indicated outstanding plants.
+  It captures available numeric values from their current sensors and the tent
+  at confirmation time. If only some plants were checked, open the round instead.
+  The action expires after two hours or at local midnight, whichever comes first.
+  A new visit, a changed set of pending plants, a restart or a rule change
+  invalidates it. The notification contains no plant names or photos.
+- **Foto hinzufügen** opens the photo editor for the first outstanding plant.
+  Choose the plant and file before saving. PlantRun cannot take a photo on its own.
+- **In 30 Min.** schedules one repeat, respecting quiet hours and new entries.
+
+An administrator can enable the Sunday digest separately, without a contact.
+At 19:00 local HA time on Sunday it sends a link for that week if there is an
+active run and quiet hours permit it. The panel also offers the weekly card in
+**Heute** and the Journal. Weeks run Monday through Sunday in the browser's
+local calendar. The card compares journal photos or shows the recorded phase
+when a photo is missing. It reads first and last available Recorder measurements
+within the selected assignment and week. It saves no additional sensor history.
+
+The night scene follows the device clock from 22:00 to 06:00. Weather effects
+use the first available HA weather entity. Both are decorative. Archived runs
+form the **Blattlexikon** or **Erinnerungsgarten** with shared collection goals.
+After seven days without an entry or a new active plant, the panel offers to
+continue today or backfill an entry without attaching today's measurements.
+Dismissing this invitation is local to the browser. No missing days are filled
+automatically.
 
 New Journal photos are written under the HA config directory in
 `plantrun_uploads/journal` and retrieved through the authenticated PlantRun
@@ -65,22 +113,37 @@ URL, as described in the [HA file hosting documentation](https://www.home-assist
 with the prior plant data and phase plan. It leaves the old journal, photos,
 result and plant sensor assignments in their original run.
 
+### Sensor calibration and history
+
+**Zeltcheck** opens from the main navigation. **Übersicht** separates the
+tent from each plant. For a cumulative energy meter, a 24-hour difference
+is shown only with a starting reading, a compatible unit and no observed
+interruptions or counter resets. The light curve samples the latest known
+reading at 15-minute intervals. Raw history stays in HA.
+
+**Boden** accepts dry and wet reference readings on separate days. A known
+midpoint can optionally be mapped to 50. Decreasing scales work too. Each
+calibration is attached to one binding, including its original unit. With only
+one point, PlantRun continues showing raw values. Complete calibrations
+produce a relative 0–100 index. A change of sensor or unit requires a new
+calibration. Existing raw percentage limits are not applied to the new index.
+The Recorder chart and Journal continue to show raw readings. PlantRun cannot
+restore variation lost when a sensor is saturated. No sensor settings in HA
+are changed by calibration.
+
+### Local development
+
+The panel loads UI SDK controls and morphdom locally from the checked-in
+vendor module. To regenerate it, run `npm ci` and `node build.mjs` inside
+`scripts/panel-ui`. Use `node build.mjs --test` for the optional test-only
+agent bridge, then run `python scripts/check_daily_panel.py --agent` at the
+repository root. The bridge is never included in the shipped module.
+
 Run the optional browser smoke test with `python scripts/check_daily_panel.py`
-using Playwright and local Chrome. It exercises the real application command
+using Playwright and its bundled Chromium headless shell. It exercises the real application command
 layer in memory, with fixture sensors and a simulated Home Assistant transport.
 The separate domain checks use `node --test tests/daily_panel.test.mjs`.
 Installation, live Recorder and photo handling, and Marketplace upgrades are separate checks.
-
-It combines:
-- guided run setup
-- a dedicated sidebar dashboard
-- a Lovelace run card
-- sensor bindings and proxy entities
-- SeedFinder cultivar enrichment
-- persistent run metadata, lifecycle, and journal history
-- Home Assistant history deeplinks scoped to a PlantRun run window
-
----
 
 ## Features
 
@@ -103,8 +166,8 @@ The rebuilt sidebar currently provides:
 - manual Strain entry plus authenticated SeedFinder suggestions when a Breeder is supplied
 - direct, timestamped Stage changes without forced transition rules
 - chronological Journal capture, filtering, editing, deletion, and attached sensor context
-- Journal-Fotos mit optionaler Bildunterschrift, sichtbarer Quelle und Auswahl als Pflanzenbild
-- Entwicklungshelfer: Rechtsklick auf das PlantRun-Logo zeigt Version und Frontend-Build bis zum Verlassen des Logos
+- journal photos with captions, source information and cover selection
+- version and frontend build on the PlantRun logo
 - dated Tent or Plant sensor assignment with reassignment history
 - completion into a durable Archive
 - separate Permanent Deletion with an exact-name warning gate
@@ -113,7 +176,7 @@ Sensor tiles are recorder-first: PlantRun stores the entity link and run time wi
 then opens Home Assistant's native History panel for the actual chart. It does not
 duplicate Home Assistant time-series data for the redesigned UI.
 
-The sidebar is shipped as dependency-free native ES modules. API transport,
+The sidebar ships as local ES modules. API transport,
 cultivation-domain calculations, views, dialogs, styles, and the custom-element
 controller are separate modules, so the integration remains easy to extend without
 a frontend build toolchain.
@@ -196,16 +259,6 @@ Guardrail:
 
 ---
 
-## Installation (HACS)
-
-1. Open **HACS → Integrations**
-2. Add this repo as a **Custom repository** (category: Integration)
-3. Install PlantRun
-4. Restart Home Assistant
-5. Add the integration via **Settings → Devices & Services**
-
----
-
 ## Main services
 
 - `plantrun.create_run`
@@ -248,3 +301,7 @@ Related docs:
 - `docs/PERFORMANCE_NOTES.md`
 - `docs/RELEASE_CHECKLIST.md`
 - `PROJECT_CONTEXT.md`
+
+## License
+
+PlantRun code is available under the [MIT License](LICENSE). Bundled dependencies and fonts retain their own licenses. See the [vendor notices](custom_components/plantrun/www/plantrun-vendor-LICENSE.txt), [Nunito license](custom_components/plantrun/www/worlds/island-LICENSE.txt) and [Pixelify Sans license](custom_components/plantrun/www/worlds/pixel-LICENSE.txt).

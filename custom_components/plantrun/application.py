@@ -6,7 +6,7 @@ import asyncio
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol
 
 from .domain import (
     BindingDraft,
@@ -115,6 +115,8 @@ class PlantRunApplication:
         self,
         command: str,
         payload: Mapping[str, Any] | None,
+        *,
+        guard: Callable[[dict[str, Any]], bool] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Execute a command and return the committed state plus its predecessor."""
 
@@ -127,6 +129,8 @@ class PlantRunApplication:
 
         async with self._command_lock:
             before = self.state()
+            if guard and not guard(before):
+                raise CommandError("Der Zeltbesuch ist nicht mehr aktuell.")
             candidate = PlantRunDomain.from_state(self._storage.domain.export_state())
             handler = getattr(self, f"_command_{command.strip()}", None)
             if handler is None:
@@ -210,6 +214,7 @@ class PlantRunApplication:
                 planted_at=planted_at,
                 stage_plan=tuple(str(stage) for stage in raw_plan),
                 initial_stage=_text(payload.get("initial_stage", "Germination"), "initial_stage"),
+                companion=payload.get("companion"),
                 strain=strain,
                 sensor_bindings=tuple(bindings),
                 nickname=_optional_text(payload.get("nickname")),
@@ -399,6 +404,11 @@ class PlantRunApplication:
             _text(payload.get("run_id"), "run_id"),
             _text(payload.get("confirmation_name"), "confirmation_name"),
         )
+
+    def _command_calibrate_probe(self, domain: PlantRunDomain, payload: dict[str, Any]) -> None:
+        if "points" not in payload:
+            raise CommandError("Messpunkte fehlen.")
+        domain.calibrate_probe(_text(payload.get("binding_id"), "binding_id"), payload["points"])
 
     def _command_set_binding_targets(self, domain: PlantRunDomain, payload: dict[str, Any]) -> None:
         domain.set_binding_targets(_mapping(payload.get("targets"), "targets"))

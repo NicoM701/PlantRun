@@ -58,6 +58,42 @@ class YieldingStorage(RecordingStorage):
 
 
 class TestPlantRunApplication(unittest.TestCase):
+    def test_probe_calibration_roundtrip_and_reassignment(self):
+        storage = RecordingStorage()
+        app = PlantRunApplication(storage)
+        start = "2026-02-01T10:00:00Z"
+        initial = asyncio.run(app.execute("create_run", dict(
+            run_name="Minze", plant_name="Minze", planted_at=start, companion=3,
+            bindings=[dict(owner="tent",metric_type="soil_moisture",entity_id="sensor.probe"),
+                      dict(owner="tent",metric_type="humidity",entity_id="sensor.air")],
+        )))
+        self.assertEqual(initial["plants"][0]["companion"],3)
+        binding, humidity = initial["sensor_bindings"]
+        def save(points, item=binding):
+            return asyncio.run(app.execute("calibrate_probe",dict(binding_id=item["id"],points=points)))
+        save(dict(dry=0,unit="%"))
+        storage.domain = PlantRunDomain.from_state(storage.commits[-1])
+        self.assertEqual(app.state()["sensor_bindings"][0]["calibration"]["dry"],0)
+        points = dict(dry=0,middle=8,wet=23,unit="%")
+        save(points)
+        for invalid in [dict(points,wet=0),dict(points,middle=25),dict(points,dry=False),
+                        dict(points,wet=float("inf")),dict(points,dry=-2),{},dict(middle=2,unit="%")]:
+            with self.assertRaises(domain_module.ValidationError):
+                save(invalid)
+        with self.assertRaises(domain_module.ValidationError):
+            save(points,humidity)
+        self.assertEqual(app.state()["sensor_bindings"][0]["calibration"],points)
+        save(None)
+        self.assertNotIn("calibration",app.state()["sensor_bindings"][0])
+        save(dict(dry=3200,wet=1400,unit="mV"))
+        state = asyncio.run(app.execute("set_binding", dict(
+            owner="tent",owner_id=binding["owner_id"],metric_type="soil_moisture",
+            entity_id="sensor.new", occurred_at="2026-02-04T10:00:00Z")))
+        self.assertNotIn("calibration",state["sensor_bindings"][-1])
+        self.assertEqual(state["sensor_bindings"][0]["calibration"]["wet"],1400)
+        with self.assertRaises(domain_module.ValidationError):
+            save(points)
+
     def test_sensor_target_survives_restart_and_archiving_is_lossless(self):
         storage = RecordingStorage()
         app = PlantRunApplication(storage)

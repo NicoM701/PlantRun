@@ -110,9 +110,10 @@
       this.shadowRoot.innerHTML = `
         <style>
           :host { display:block; color:var(--primary-text-color,#e8ece8); font-family:var(--primary-font-family, system-ui, sans-serif); }
-          .editor { display:grid; gap:14px; padding:8px 0; }
+          * { box-sizing:border-box;min-width:0; }
+          .editor { display:grid;grid-template-columns:minmax(0,1fr);overflow-wrap:anywhere; gap:14px; padding:8px 0; }
           label { display:grid; gap:7px; font-size:13px; font-weight:700; color:var(--secondary-text-color,#98a29a); }
-          input, select { width:100%; min-height:42px; border:1px solid color-mix(in srgb, var(--divider-color,#52605a) 55%, transparent); border-radius:14px; padding:10px 12px; background:var(--card-background-color,#1d2221); color:var(--primary-text-color,#fff); outline:none; }
+          input, select { width:100%;text-overflow:ellipsis; min-height:42px; border:1px solid color-mix(in srgb, var(--divider-color,#52605a) 55%, transparent); border-radius:14px; padding:10px 12px; background:var(--card-background-color,#1d2221); color:var(--primary-text-color,#fff); outline:none; }
           input:focus, select:focus { border-color:var(--success-color,#31c76b); }
           .toggle { display:flex; align-items:center; justify-content:space-between; gap:12px; border:1px solid color-mix(in srgb, var(--divider-color,#52605a) 55%, transparent); border-radius:14px; padding:12px; background:var(--card-background-color,#1d2221); }
           .toggle input { width:auto; min-height:auto; }

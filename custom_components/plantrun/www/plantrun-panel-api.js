@@ -49,6 +49,29 @@ export class PlantRunApi {
     });
   }
 
+  async recentReadings(ids, start, end) {
+    const query = new URLSearchParams({
+      filter_entity_id: ids.join(","), end_time:new Date(end).toISOString(),
+      minimal_response:"true", significant_changes_only:"true",
+    });
+    const data = await this._requireHass().callApi(
+      "GET", `history/period/${encodeURIComponent(new Date(start).toISOString())}?${query}`,
+    );
+    return Object.fromEntries((data || []).filter(rows => ids.includes(rows?.[0]?.entity_id))
+      .map(rows => [rows[0].entity_id,rows]));
+  }
+
+  async getHistoryWithUnits(entityId, start, end) {
+    const query = new URLSearchParams({
+      filter_entity_id:entityId, end_time:new Date(end).toISOString(),
+      significant_changes_only:"true",
+    });
+    const data = await this._requireHass().callApi(
+      "GET", `history/period/${encodeURIComponent(new Date(start).toISOString())}?${query}`,
+    );
+    return Array.isArray(data?.[0]) ? data[0] : [];
+  }
+
   async getRecorderHistory(entityId, start, end) {
     const hass = this._requireHass();
     const startIso = new Date(start).toISOString();

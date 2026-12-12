@@ -126,9 +126,12 @@ class DashboardJsContractsTests(unittest.TestCase):
 
     def test_create_flow_is_three_steps_for_one_plant_and_one_run(self):
         source = panel_source()
-        self.assertIn("1. Strain und Pflanze", source)
-        self.assertIn("2. Ablauf und Sensoren", source)
-        self.assertIn("3. Prüfen und anlegen", source)
+        self.assertIn('["Pflanze","Start","Vorschau"]', source)
+        self.assertIn('_pickFriend(draft,"create-buddy","leaves")', source)
+        self.assertIn('_pickFriend(this._plantDraft,"choose-companion"', source)
+        self.assertIn('data-action="choose-start"', source)
+        self.assertIn('data-part-key="strain-search"', source)
+        self.assertIn('data-part-key="create-sensors"', source)
         self.assertIn('command("create_run"', source)
         self.assertIn("plant_name:", source)
         self.assertIn("initial_stage:", source)

@@ -354,6 +354,13 @@ class PlantRunProxySensor(CoordinatorEntity[PlantRunCoordinator], SensorEntity):
         source_device_class = attrs.get("device_class")
         source_state_class = attrs.get("state_class")
 
+        # Analog probes can expose voltage, ADC counts or no unit at all.
+        if self.metric_type == "soil_moisture" and source_unit != "%":
+            self._attr_native_unit_of_measurement = source_unit
+            self._attr_device_class = source_device_class if source_device_class == "voltage" else None
+            self._attr_state_class = source_state_class or "measurement"
+            return
+
         if self.metric_type == "light":
             normalized_light_unit = _normalize_light_unit(source_unit)
             self._attr_native_unit_of_measurement = normalized_light_unit

@@ -161,6 +161,7 @@ def _install_homeassistant_stubs() -> None:
     core.callback = callback
     sys.modules["homeassistant.core"] = core
     event = types.ModuleType("homeassistant.helpers.event")
+    event.async_track_time_change = lambda *args, **kwargs: lambda: None
     event.async_call_later = lambda *args: lambda: None
     event.async_track_state_change_event = lambda *args: lambda: None
     sys.modules["homeassistant.helpers.event"] = event
@@ -505,14 +506,21 @@ class StabilityLifecycleTests(unittest.TestCase):
         self.assertFalse(result[0]["rule"]["enabled"])
         hass.states = types.SimpleNamespace(get=lambda _: types.SimpleNamespace(
             attributes={"device_class": "door"}))
+        listeners = {}
+        def listen(name, callback):
+            listeners[name] = callback
+            return lambda: listeners.pop(name)
+        hass.bus = types.SimpleNamespace(async_listen=listen)
         hass.services.async_register("notify", "mobile_app_test", None)
         rule = {"enabled": True, "contact": "binary_sensor.door", "target": "notify.mobile_app_test"}
         asyncio.run(ws(hass, connection, {"id": 3, "rule": rule}))
         self.assertTrue(result[-1]["rule"]["enabled"])
+        self.assertIn("mobile_app_notification_action", listeners)
         self.assertFalse(hass.services.calls)
         prompt = entry.runtime_data["prompt"]
         asyncio.run(self.integration.async_unload_entry(hass, entry))
         self.assertTrue(prompt._closed)
+        self.assertFalse(listeners)
 
     def test_setup_entry_sets_runtime_data_and_registers_module_panel_once(self):
         frontend = sys.modules["homeassistant.components.frontend"]

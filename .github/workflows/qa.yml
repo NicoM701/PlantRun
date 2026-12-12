@@ -18,3 +18,13 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Run unit test suite
         run: python -m unittest discover -s tests -p 'test_*.py'
+
+  panel-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --test tests/daily_panel.test.mjs
+      - run: node --check custom_components/plantrun/www/plantrun-panel.js

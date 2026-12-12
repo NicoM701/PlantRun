@@ -1,0 +1,12 @@
+{
+  "name": "plantrun-panel-build",
+  "private": true,
+  "type": "module",
+  "scripts": {"build": "node build.mjs"},
+  "dependencies": {
+    "@ui-sdk/core": "0.1.0-beta.25",
+    "@ui-sdk/web": "0.1.0-beta.25",
+    "morphdom": "2.7.8"
+  },
+  "devDependencies": {"esbuild": "0.28.2"}
+}

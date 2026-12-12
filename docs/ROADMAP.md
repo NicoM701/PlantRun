@@ -8,15 +8,24 @@ The first target is deliberately narrow: record the cultivation cycle that has a
 
 ## Current truth
 
-- GitHub and Marketplace release target `v0.9.0` contains both illustrated looks,
-  guided rounds, editable range indicators, the Journal, companion albums and
-  an optional door reminder.
-- Home Assistant live validation baseline is `v0.9.0`. Verify the loaded
-  manifest after restarting, independently from the Marketplace download.
-- The storage contract remains v3. A plant can carry its companion and each
-  dated sensor binding can carry a range. Existing assignments are retained.
-- Earlier prototype assets and personal intake material are outside the release.
-  The original rollout milestones below are historical planning notes.
+- GitHub and Marketplace release target `v0.10.0` adds individual probe calibration, guided setup, weekly reviews, collections and optional mobile visit actions.
+- Live Home Assistant upgrade target is `v0.10.0` from `v0.9.0`. Verify the loaded version after restarting and check archived journals separately from the download.
+- Storage stays on schema v3. A calibration and its optional target belong to one dated sensor binding.
+- Distribution is via a custom integration repository. HACS default catalog submission is planned after a real growing cycle has been tested.
+
+## Next field test
+
+- Start a real run, calibrate each probe using its own reference points and compare the readings with the actual substrate.
+- Verify door timing, notification delivery, inspection, snooze and photo capture on a phone. Check that the Journal survives restarts.
+- Evaluate the weekly review and how often the user chooses to log after the first few weeks.
+
+## Later exploration
+
+- Support additional plant types with optional species profiles, different stage plans, illustrations and vocabulary. Keep custom phases and the existing archive usable.
+- Extend optional bindings to pH, water and substrate temperature, tank level, CO₂, air pressure, nutrient solution TDS, PPFD and daily light integral. Consider VPD where the inputs are available. Distinguish measured from derived values and do not infer PPFD from lux without a known conversion.
+- Support more manufacturers through Home Assistant entities, documented units, per-probe calibration, missing-data handling and compatible history. Survey real devices and validate each metric before advertising support.
+
+The milestones below document the original implementation plan.
 
 ## Phase 1: usable capture slice
 

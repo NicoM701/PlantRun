@@ -97,6 +97,7 @@ class RunDraft:
     container: str | None = None
     substrate: str | None = None
     light_schedule: str | None = None
+    companion: int | None = None
 
 
 @dataclass(frozen=True)
@@ -167,6 +168,7 @@ class SensorBinding:
     started_at: datetime
     ended_at: datetime | None = None
     target: Mapping[str, object] | None = None
+    calibration: Mapping[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -278,7 +280,7 @@ class PlantRunDomain:
 
         plant = Plant(
             id=self._id_factory("plant"),
-            companion=len(self._plants) % 4,
+            companion=len(self._plants) % 4 if draft.companion is None else self._companion(draft.companion),
             tent_id=tent.id,
             name=plant_name,
             strain=deepcopy(draft.strain),
@@ -661,13 +663,51 @@ class PlantRunDomain:
             raise ValidationError("Prozentwerte müssen zwischen 0 und 100 liegen.")
         return {"minimum": low, "maximum": high, "unit": unit}
 
+    @staticmethod
+    def _calibration(metric: str, raw: object) -> dict[str, object] | None:
+        if raw is None:
+            return None
+        if metric != "soil_moisture" or not isinstance(raw, Mapping):
+            raise ValidationError("Kalibrierung nur für Bodenfeuchte möglich.")
+        unit = raw.get("unit")
+        if not isinstance(unit, str) or len(unit) > 40:
+            raise ValidationError("Einheit des Fühlers fehlt.")
+        values = {key: raw[key] for key in ("dry", "middle", "wet") if raw.get(key) is not None}
+        if not values or not all(type(v) in (float, int) and -1e12 <= v <= 1e12
+                                 and math.isfinite(v) for v in values.values()):
+            raise ValidationError("Bitte mindestens einen gültigen Messpunkt angeben.")
+        if unit == "%" and any(not 0 <= v <= 100 for v in values.values()):
+            raise ValidationError("Prozentwerte müssen zwischen 0 und 100 liegen.")
+        if len(set(values.values())) != len(values):
+            raise ValidationError("Die Referenzwerte müssen unterschiedlich sein.")
+        if "middle" in values:
+            if len(values) != 3 or not (min(values["dry"], values["wet"]) < values["middle"]
+                                        < max(values["dry"], values["wet"])):
+                raise ValidationError("Der mittlere Messpunkt muss zwischen trocken und nass liegen.")
+        return {"unit": unit, **values}
+
+    def calibrate_probe(self, binding_id: str, points: object) -> None:
+        binding = self._bindings.get(binding_id)
+        if not binding or binding.ended_at or binding.metric_type != "soil_moisture":
+            raise ValidationError("Kein aktiver Bodenfühler für diese Zuordnung.")
+        self._bindings[binding_id] = replace(
+            binding, calibration=self._calibration(binding.metric_type, points)
+        )
+
     def set_binding_targets(self, targets: Mapping[str, object]) -> None:
         updates = {}
         for binding_id, raw in targets.items():
             binding = self._bindings.get(binding_id)
             if not binding or binding.ended_at is not None:
                 raise ValidationError("Sensorzuordnung geändert. Bitte neu laden.")
-            updates[binding_id] = replace(binding, target=self._target(raw))
+            target = self._target(raw)
+            if target and binding.metric_type == "soil_moisture":
+                points = binding.calibration or {}
+                if not {"wet", "dry"} <= points.keys() or target["unit"] != "Index":
+                    raise ValidationError("Bitte zuerst den Bodenfühler kalibrieren.")
+                if target["minimum"] < 0 or target["maximum"] > 100:
+                    raise ValidationError("Der Index liegt zwischen 0 und 100.")
+            updates[binding_id] = replace(binding, target=target)
         self._bindings.update(updates)
 
     def set_sensor_binding(
@@ -897,6 +937,7 @@ class PlantRunDomain:
                     "owner_id": item.owner_id,
                     "metric_type": item.metric_type,
                     **({"target": dict(item.target)} if item.target is not None else {}),
+                    **({"calibration": dict(item.calibration)} if item.calibration else {}),
                     "entity_id": item.entity_id,
                     "started_at": item.started_at.isoformat(),
                     "ended_at": item.ended_at.isoformat() if item.ended_at else None,
@@ -1157,6 +1198,7 @@ class PlantRunDomain:
                 owner_id=text_value(raw, "owner_id"),
                 metric_type=text_value(raw, "metric_type"),
                 target=domain._target(raw.get("target")),
+                calibration=domain._calibration(text_value(raw, "metric_type"), raw.get("calibration")),
                 entity_id=text_value(raw, "entity_id"),
                 started_at=time_value(raw, "started_at"),
                 ended_at=optional_time(raw, "ended_at"),

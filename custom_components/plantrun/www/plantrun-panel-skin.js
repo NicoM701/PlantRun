@@ -1,4 +1,5 @@
-import { worldStyles } from "./plantrun-panel-world-styles.js?v=0.9.0";
+import { bookStyles } from "./plantrun-panel-book-styles.js?v=0.10.0";
+import { worldStyles } from "./plantrun-panel-world-styles.js?v=0.10.0";
 export const dailyStyles = `
   .app {
     --bg:#111a18; --surface:#1c2925; --surface-2:#24332e; --surface-3:#30443b;
@@ -11,7 +12,7 @@ export const dailyStyles = `
   .app.theme-light { --water:#246494; --quiet:var(--muted); }
   .glyph { width:20px;height:20px;flex-shrink:0;vertical-align:middle; }
   button { cursor:pointer; font-size:14px; }
-  button:active:not(:disabled) { translate:0 1px; }
+  button:active:not(:disabled) { filter:brightness(.95); }
   .mast,.desktop-nav,.rail-brand,.nav-button,.look-button,.climate,.climate>span,.stamps,.plan-row,.selector,.upcoming>div {
     display:flex;align-items:center;
   }
@@ -69,19 +70,15 @@ export const dailyStyles = `
   .toast button { border:0;background:transparent;text-decoration:underline;min-height:44px;font-weight:bold; }
   .photos,.run-workspace>*,.journal-screen>*,.archive-screen>*,.drawer-body>* { min-width:0; }
   .photos>div { display:flex;gap:14px;overflow:auto;scroll-snap-type:x proximity; }
-  .photos figure { margin:12px 0;scroll-snap-align:start; }
   .photos img { width:clamp(200px,28vw,360px);height:260px;object-fit:cover;border-radius:18px; }
   .journal-entry,.plan-row,.workspace-identity,.outcome,.dialog-error,.sensor-context,.archive-list { overflow-wrap:anywhere; }
   .plan-row { gap:8px; }
   .plan-row b { flex:1; }
-  .plan-row input { min-width:0; }
   .field,.field-label,.attachment-upload,.sensor-context,.entry-type,.journal-filters label,.optional-details { font-size:13px; }
   input,textarea,select { font-size:16px;max-width:100%;min-width:0; }
   .sensor-create-row { grid-template-columns:minmax(0,1fr) minmax(0,1.3fr) minmax(0,1fr) auto; }
-  .compact-modal .sensor-create-row { grid-template-columns:1fr; }
   .stage-choice input:focus-visible+span,.attachment-upload:focus-within { outline:2px solid var(--focus); }
   .journal-media-heading { align-items:center;display:flex; }
-  .journal-drawer { height:100dvh; }
   .drawer-body { grid-template-columns:minmax(0,1fr);gap:14px; }
   .stage-target { overflow-wrap:anywhere; }
   .stage-target.current { opacity:1; }
@@ -125,7 +122,6 @@ export const dailyStyles = `
     .drawer-body { padding:16px 18px; }
     .run-footer { display:grid; }
     .journal-entry { grid-template-columns:minmax(0,1fr); }
-    .archive-list article>button { grid-template-columns:54px minmax(0,1fr) 28px; }
   }
   @container(max-width:880px) {
     .mast { gap:8px; }
@@ -141,4 +137,5 @@ export const dailyStyles = `
     .week button { font-size:11px; }
   }
   ${worldStyles}
+  ${bookStyles}
 `;

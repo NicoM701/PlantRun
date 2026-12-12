@@ -40,8 +40,8 @@ class DashboardPanelInteractionRegressionTests(unittest.TestCase):
 
     def test_create_flow_keeps_initial_stage_in_the_plan(self):
         assert_has_snippets(self, self.source, [
-            'target.dataset.createField === "initial_stage"',
-            "this._createDraft.stage_plan.includes(target.value)",
+            'name === "choose-start"',
+            "this._createDraft.stage_plan.includes(action.dataset.stage)",
             "stage === draft.initial_stage ? \"disabled\" : \"\"",
             "if (stage === this._createDraft.initial_stage && !target.checked)",
         ])
