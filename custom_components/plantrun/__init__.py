@@ -3,6 +3,7 @@ import base64
 import binascii
 import copy
 from dataclasses import asdict
+import inspect
 import logging
 import re
 from datetime import datetime, timezone
@@ -16,7 +17,7 @@ import voluptuous as vol
 from homeassistant.components import websocket_api
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import HassJob, HomeAssistant, ServiceCall
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers import entity_registry as er
@@ -55,7 +56,7 @@ from .panel import (
 from . import providers_seedfinder as _providers_seedfinder
 from .retention import async_capture_daily_rollup, get_summary_with_rollup_fallback
 from .run_resolution import resolve_run_or_raise
-from .store import PlantRunStorage
+from .store import PlantRunStorage, SaveFailed
 from .summary import summary_energy_preferences_from_options
 
 async_fetch_cultivar_image = _providers_seedfinder.async_fetch_cultivar_image
@@ -100,7 +101,17 @@ _OBSOLETE_LEGACY_UNIQUE_IDS = {
 def _write_uploaded_image(output_dir: Path, output_name: str, raw: bytes) -> None:
     """Persist uploaded image data outside the event loop."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / output_name).write_bytes(raw)
+    target = output_dir / output_name
+    temp = output_dir / f".{output_name}.{uuid4().hex}.tmp"
+    try:
+        temp.write_bytes(raw)
+        temp.replace(target)
+    except OSError:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 # Keep the raw file below Home Assistant's default ~4 MiB websocket frame
@@ -199,7 +210,7 @@ async def _prepare_journal_attachments(
             normalized.append(attachment)
         prepared["attachments"] = normalized
         return prepared, created_paths
-    except Exception:
+    except BaseException:
         await _remove_paths(hass, created_paths)
         raise
 
@@ -381,26 +392,32 @@ async def websocket_command(
         await _remove_paths(hass, created_paths)
         connection.send_error(msg["id"], "invalid_command", str(err))
         return
-    except OSError as err:
+    except SaveFailed as err:
+        # The file on disk does not know the new photos.
         await _remove_paths(hass, created_paths)
+        connection.send_error(msg["id"], "persistence_failed", str(err))
+        return
+    except OSError as err:
+        # Persistence outcome may be ambiguous; keep uploaded files rather than risk deleting committed media.
         _LOGGER.exception("Unable to persist PlantRun command %s", msg["command"])
         connection.send_error(msg["id"], "persistence_failed", str(err))
         return
     except Exception:
-        await _remove_paths(hass, created_paths)
+        # Unexpected failure may have occurred after disk commit; never delete possibly committed media.
         _LOGGER.exception("Unexpected PlantRun command failure: %s", msg["command"])
         connection.send_error(msg["id"], "command_failed", "PlantRun konnte den Befehl nicht ausführen")
         return
 
-    # The v3 store has already rebuilt its HA projections. Publish them now so
-    # a phase or sensor change does not wait for the next coordinator poll.
+    # The v3 store publishes committed projections via storage.set_on_commit().
+    # Keep a fallback for test doubles that replace PlantRunStorage without that hook.
     for runtime in hass.data.get(DOMAIN, {}).values():
         if isinstance(runtime, dict) and runtime.get("application") is application:
-            try:
-                runtime["coordinator"].async_set_updated_data(runtime["storage"].runs)
-            except Exception:
-                # The command is committed. Never report a failed write or retry it.
-                _LOGGER.exception("PlantRun could not refresh the sensor projections")
+            if not hasattr(runtime.get("storage"), "set_on_commit") and not runtime.get("unloading"):
+                try:
+                    runtime["coordinator"].async_set_updated_data(runtime["storage"].runs)
+                except Exception:
+                    # The command is committed. Never report a failed write or retry it.
+                    _LOGGER.exception("PlantRun could not refresh the sensor projections")
             break
     await _cleanup_removed_journal_media(hass, before_state, state)
     connection.send_result(msg["id"], state)
@@ -604,9 +621,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "storage": storage,
         "coordinator": coordinator,
         "application": application,
+        "unloading": False,
     }
     hass.data[DOMAIN][entry.entry_id] = runtime_data
     entry.runtime_data = runtime_data
+
+    def _publish_committed_projections() -> None:
+        if runtime_data.get("unloading") or not getattr(hass, "is_running", True):
+            return
+        if hasattr(coordinator, "async_set_updated_data"):
+            coordinator.async_set_updated_data(storage.runs)
+
+    if hasattr(storage, "set_on_commit"):
+        storage.set_on_commit(_publish_committed_projections)
 
     removed_legacy_entities = _async_remove_obsolete_legacy_entities(hass, entry)
     if removed_legacy_entities:
@@ -628,14 +655,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
+    # A stop waits for the running change first. Home Assistant limits this to 20 seconds.
+    entry.async_on_unload(hass.async_add_shutdown_job(HassJob(application.async_finish)))
     runtime_data["prompt"] = await setup_prompt(hass, entry, application)
 
-    def resolve_target_run(call: ServiceCall) -> RunData:
+    def resolve_target_run(call: ServiceCall, run_id: str | None = None) -> RunData:
         """Resolve target run from explicit id/name or active run compatibility args."""
         try:
             return resolve_run_or_raise(
                 storage,
-                run_id=call.data.get(ATTR_RUN_ID),
+                run_id=run_id or call.data.get(ATTR_RUN_ID),
                 run_name=call.data.get(ATTR_RUN_NAME),
                 use_active_run=call.data.get(ATTR_USE_ACTIVE_RUN, False),
                 strict_active_resolution=call.data.get(ATTR_STRICT_ACTIVE_RESOLUTION, False),
@@ -647,7 +676,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             raise ServiceValidationError(f"Run resolution failed: {err}") from err
 
     async def refresh_after_update() -> None:
-        await coordinator.async_request_refresh()
+        if runtime_data.get("unloading") or not getattr(hass, "is_running", True):
+            return
+        if not hasattr(storage, "set_on_commit"):
+            await coordinator.async_request_refresh()
 
     async def handle_create_daily_rollup(call: ServiceCall) -> None:
         """Capture one daily summary snapshot for a target run."""
@@ -697,18 +729,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         run.phases.append(Phase(name=canonical_phase, start_time=now))
 
-        if canonical_phase == "Harvested":
-            run.end_time = now
-            run.status = "ended"
-            if storage.active_run_id == run.id:
-                replacement = next((r.id for r in storage.runs if r.status == "active"), None)
-                await storage.async_set_active_run_id(replacement)
-        else:
-            run.end_time = None
-            run.status = "active"
-            await storage.async_set_active_run_id(run.id)
+        harvested = canonical_phase == "Harvested"
+        run.end_time = now if harvested else None
+        run.status = "ended" if harvested else "active"
 
         await storage.async_update_run(run)
+        # Not before, because an ended run refuses the change and Harvested must save first.
+        if not harvested:
+            await storage.async_set_active_run_id(run.id)
+        elif storage.active_run_id == run.id:
+            replacement = next((r.id for r in storage.runs if r.status == "active"), None)
+            await storage.async_set_active_run_id(replacement)
         await refresh_after_update()
         _LOGGER.info("Added phase %s to run %s", canonical_phase, run.id)
 
@@ -769,15 +800,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await refresh_after_update()
         _LOGGER.info("Ended run %s", run.id)
 
+    # The newest set_cultivar call for each run. An older one that is still searching gives way.
+    newest_strain_call: dict[str, ServiceCall] = {}
+
     async def handle_set_cultivar(call: ServiceCall) -> None:
         """Handle the set_cultivar service using SeedFinder provider."""
-        run = resolve_target_run(call)
+
+        def strain_of(run: RunData) -> tuple[Any, ...] | None:
+            """Without the picture. That is the one of the plant, and it may change."""
+            strain = run.cultivar
+            return strain and (strain.name, strain.breeder, strain.flower_window_days, strain.detail_url)
 
         cultivar_name = call.data["cultivar_name"].strip()
         if not cultivar_name:
             raise ServiceValidationError("cultivar_name must not be empty after trimming whitespace.")
         breeder = str(call.data.get("breeder", "")).strip()
         strain = str(call.data.get("strain", "")).strip()
+
+        async with application.writing():
+            run = resolve_target_run(call)
+            run_id, strain_before = run.id, strain_of(run)
+            newest_strain_call[run_id] = call
 
         if breeder:
             lookup_strain = strain or cultivar_name
@@ -798,21 +841,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 selected.image_url = image_selection.url
             else:
                 image_selection = None
+        else:
+            selected = CultivarSnapshot(name=cultivar_name, breeder="Unknown (Manual Entry)")
+
+        # The search ran without the lock. Read the same run again and keep what changed meanwhile.
+        async with application.writing():
+            run = resolve_target_run(call, run_id)
+            if newest_strain_call[run_id] is not call or strain_of(run) != strain_before:
+                raise ServiceValidationError(
+                    f"Another strain was chosen for run '{run_id}' in the meantime. Nothing was saved."
+                )
             run.cultivar = selected
             if selected.image_url and not run.image_url:
                 run.image_url = selected.image_url
                 run.image_source = "seedfinder"
-            _LOGGER.info(
-                "Attached Cultivar %s from SeedFinder to run %s", run.cultivar.name, run.id
-            )
-        else:
-            run.cultivar = CultivarSnapshot(name=cultivar_name, breeder="Unknown (Manual Entry)")
-            _LOGGER.info(
-                "Saved manual cultivar snapshot for run %s (name=%s)", run.id, cultivar_name
-            )
-
-        await storage.async_update_run(run)
+            await storage.async_update_run(run)
         await refresh_after_update()
+        _LOGGER.info("Attached Cultivar %s (%s) to run %s", selected.name, selected.breeder, run_id)
 
     async def handle_add_binding(call: ServiceCall) -> None:
         """Handle the add_binding service."""
@@ -1003,7 +1048,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             sanitized = re.sub(r"[^a-zA-Z0-9_-]+", "_", run.id)
             ts = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
-            output_name = f"{sanitized}_{ts}{suffix}"
+            output_name = f"{sanitized}_{ts}_{uuid4().hex[:12]}{suffix}"
 
             output_dir = Path(hass.config.path("www", UPLOADS_SUBDIR))
             await hass.async_add_executor_job(
@@ -1018,7 +1063,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         else:
             raise ServiceValidationError("Provide either image_data or image_url.")
 
-        await storage.async_update_run(run)
+        try:
+            await storage.async_update_run(run)
+        except SaveFailed:
+            if image_data:
+                await _remove_paths(hass, [output_dir / output_name])
+            raise
         await refresh_after_update()
 
     run_resolution_schema = {
@@ -1031,10 +1081,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         ),
     }
 
-    def register_service(name: str, handler: Any, schema: vol.Schema) -> None:
+    def register_service(
+        name: str, handler: Any, schema: vol.Schema, *, waits_for_network: bool = False
+    ) -> None:
+        """Register a service that runs while nobody else writes.
+
+        One that waits for the network has to call ``application.writing`` itself, around each
+        part that reads and saves.
+        """
+
+        async def in_turn(call: ServiceCall) -> None:
+            async with application.writing():
+                await handler(call)
+
         if hass.services.has_service(DOMAIN, name):
             hass.services.async_remove(DOMAIN, name)
-        hass.services.async_register(DOMAIN, name, handler, schema=schema)
+        hass.services.async_register(
+            DOMAIN, name, handler if waits_for_network else in_turn, schema=schema
+        )
 
     register_service(
         "create_run",
@@ -1121,6 +1185,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 vol.Optional("strain"): str,
             }
         ),
+        waits_for_network=True,
     )
 
     register_service(
@@ -1213,21 +1278,35 @@ async def async_remove_config_entry_device(
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    if unload_ok:
-        prompt = hass.data[DOMAIN].get(entry.entry_id, {}).get("prompt")
-        if prompt:
-            prompt.close()
-        hass.data[DOMAIN].pop(entry.entry_id, None)
-        entry.runtime_data = None
-        has_other_entries = any(
-            isinstance(value, dict) and "storage" in value
-            for value in hass.data.get(DOMAIN, {}).values()
-        )
-        if not has_other_entries:
-            async_unregister_panel(hass)
+    # A refused or interrupted platform unload leaves the entry loaded.
+    # Do not detach callbacks or close its storage until HA confirms success.
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        return False
 
-    return unload_ok
+    domain_data = hass.data.get(DOMAIN, {})
+    runtime = domain_data.pop(entry.entry_id, None)
+    if isinstance(runtime, dict):
+        runtime["unloading"] = True
+        if prompt := runtime.get("prompt"):
+            prompt.close()
+        if (storage := runtime.get("storage")) is not None and hasattr(storage, "set_on_commit"):
+            storage.set_on_commit(None)
+        if (application := runtime.get("application")) is not None:
+            await application.async_close()
+        if (coordinator := runtime.get("coordinator")) is not None and inspect.iscoroutinefunction(
+            getattr(coordinator, "async_shutdown", None)
+        ):
+            await coordinator.async_shutdown()
+
+    entry.runtime_data = None
+    has_other_entries = any(
+        isinstance(value, dict) and "storage" in value
+        for value in hass.data.get(DOMAIN, {}).values()
+    )
+    if not has_other_entries:
+        async_unregister_panel(hass)
+
+    return True
 
 
 async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:

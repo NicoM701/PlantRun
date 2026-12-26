@@ -24,6 +24,11 @@ def _active_runs(storage: PlantRunStorage) -> list[RunData]:
     return [run for run in storage.runs if run.status == "active"]
 
 
+def _resolved_run(storage: PlantRunStorage, run: RunData) -> RunData:
+    """Return the run via storage.get_run so PlantRunStorage hands out a private copy."""
+    return storage.get_run(run.id) or run
+
+
 def resolve_run_or_raise(
     storage: PlantRunStorage,
     *,
@@ -49,7 +54,7 @@ def resolve_run_or_raise(
     if run_name:
         matches = [run for run in storage.runs if _norm(run.friendly_name) == _norm(run_name)]
         if len(matches) == 1:
-            return matches[0]
+            return _resolved_run(storage, matches[0])
         if not matches:
             raise ValueError(f"No run found with run_name '{run_name}'.")
         raise ValueError(
@@ -65,7 +70,7 @@ def resolve_run_or_raise(
     if not active_runs:
         raise ValueError("No active run is available.")
     if len(active_runs) == 1:
-        return active_runs[0]
+        return _resolved_run(storage, active_runs[0])
 
     if strict_active_resolution:
         descriptors = [f"{run.friendly_name} ({run.id})" for run in active_runs]
@@ -82,13 +87,13 @@ def resolve_run_or_raise(
         if active_run_id:
             for run in active_runs:
                 if run.id == active_run_id:
-                    return run
+                    return _resolved_run(storage, run)
         if active_run_strategy == ACTIVE_RUN_STRATEGY_ACTIVE_RUN_ID:
             raise ValueError(
                 "active_run_strategy='active_run_id' requires a valid active_run_id."
             )
 
     if active_run_strategy == ACTIVE_RUN_STRATEGY_FIRST_ACTIVE:
-        return active_runs[0]
+        return _resolved_run(storage, active_runs[0])
 
-    return active_runs[0]
+    return _resolved_run(storage, active_runs[0])

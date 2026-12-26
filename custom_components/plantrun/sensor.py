@@ -4,7 +4,7 @@ from typing import Any
 
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.helpers.event import async_track_state_change_event
@@ -95,6 +95,8 @@ async def async_setup_entry(
     async_add_entities(initial_entities)
 
     def _handle_coordinator_update() -> None:
+        if data.get("unloading"):
+            return
         new_entities = _collect_new_entities()
         if new_entities:
             async_add_entities(new_entities)
@@ -289,6 +291,8 @@ class PlantRunProxySensor(CoordinatorEntity[PlantRunCoordinator], SensorEntity):
         self.source_entity_id = binding.sensor_id
         self.binding_id = binding.id
         self._remove_source_listener = None
+        self._remove_source_on_remove_registered = False
+        self._removed = False
         
         self._attr_unique_id = _binding_unique_id(run_id, binding)
         self._attr_name = self.metric_type.replace("_", " ").title()
@@ -333,6 +337,13 @@ class PlantRunProxySensor(CoordinatorEntity[PlantRunCoordinator], SensorEntity):
         source_changed = binding.sensor_id != self.source_entity_id
         metric_changed = binding.metric_type != self.metric_type
         if not source_changed and not metric_changed:
+            if (
+                not self._removed
+                and getattr(self, "hass", None) is not None
+                and self._remove_source_listener is None
+            ):
+                self._track_source_entity()
+                self._load_current_source_state(write_state=False)
             return True
 
         self.metric_type = binding.metric_type
@@ -341,8 +352,8 @@ class PlantRunProxySensor(CoordinatorEntity[PlantRunCoordinator], SensorEntity):
         self._attr_name = self.metric_type.replace("_", " ").title()
         self._attr_native_value = None
 
-        if hasattr(self, "hass"):
-            if source_changed:
+        if not self._removed and getattr(self, "hass", None) is not None:
+            if source_changed or self._remove_source_listener is None:
                 self._track_source_entity()
             self._load_current_source_state(write_state=False)
         return True
@@ -386,10 +397,11 @@ class PlantRunProxySensor(CoordinatorEntity[PlantRunCoordinator], SensorEntity):
 
     def _source_state_available(self) -> bool:
         """Return true when the source entity exists and is usable."""
-        if not hasattr(self, "hass"):
+        hass = getattr(self, "hass", None)
+        if hass is None:
             return True
 
-        state = self.hass.states.get(self.source_entity_id)
+        state = hass.states.get(self.source_entity_id)
         if state is None:
             return False
         return self._normalize_source_native_value(state.state) is not None
@@ -432,9 +444,10 @@ class PlantRunProxySensor(CoordinatorEntity[PlantRunCoordinator], SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
+        hass = getattr(self, "hass", None)
         source_exists = True
-        if hasattr(self, "hass"):
-            source_exists = self.hass.states.get(self.source_entity_id) is not None
+        if hass is not None:
+            source_exists = hass.states.get(self.source_entity_id) is not None
         binding = self._current_binding() or Binding(
             metric_type=self.metric_type,
             sensor_id=self.source_entity_id,
@@ -454,33 +467,66 @@ class PlantRunProxySensor(CoordinatorEntity[PlantRunCoordinator], SensorEntity):
             "history_context": context,
         }
 
+    @callback
     def _handle_coordinator_update(self) -> None:
         """Update availability as runtime bindings are added/removed."""
-        if not self._sync_binding_from_run() or not self.available:
+        if self._removed or getattr(self, "hass", None) is None:
+            return
+        if not self._sync_binding_from_run():
+            self._untrack_source_entity()
+            self._attr_native_value = None
+        elif not self.available:
             self._attr_native_value = None
         self.async_write_ha_state()
 
+    @callback  # Run inline on the event loop so quick readings stay ordered and cannot race unload.
     def _handle_source_state_change(self, event: Event) -> None:
         """Mirror source state changes while preserving unavailable/orphan semantics."""
+        if (
+            self._removed
+            or getattr(self, "hass", None) is None
+            or not self._binding_still_exists()
+        ):
+            return
+        event_entity_id = event.data.get("entity_id")
+        if (
+            isinstance(event_entity_id, str)
+            and event_entity_id.casefold() != self.source_entity_id.casefold()
+        ):
+            return
         new_state = event.data.get("new_state")
         if new_state is None:
             self._attr_native_value = None
-            self.schedule_update_ha_state()
+            self.async_write_ha_state()
             return
         self._apply_source_metadata(new_state.attributes)
         self._attr_native_value = self._normalize_source_native_value(new_state.state)
-        self.schedule_update_ha_state()
+        self.async_write_ha_state()
+
+    @callback
+    def _untrack_source_entity(self) -> None:
+        """Stop listening to the current source entity."""
+        remove = self._remove_source_listener
+        if remove is not None:
+            self._remove_source_listener = None
+            remove()
+
+    @callback
+    def _on_entity_remove(self) -> None:
+        """Detach source tracking once when the entity is removed or aborted."""
+        self._removed = True
+        self._remove_source_on_remove_registered = False
+        self._untrack_source_entity()
 
     def _track_source_entity(self) -> None:
         """Track the current source entity, replacing stale listeners after binding edits."""
-        if self._remove_source_listener is not None:
-            self._remove_source_listener()
-            self._remove_source_listener = None
-        remove = async_track_state_change_event(
+        self._untrack_source_entity()
+        self._remove_source_listener = async_track_state_change_event(
             self.hass, [self.source_entity_id], self._handle_source_state_change
         )
-        self._remove_source_listener = remove
-        self.async_on_remove(remove)
+        if not self._remove_source_on_remove_registered:
+            self._remove_source_on_remove_registered = True
+            self.async_on_remove(self._on_entity_remove)
 
     def _load_current_source_state(self, *, write_state: bool) -> None:
         """Initialize proxy value from the current source state if it exists."""
@@ -495,8 +541,19 @@ class PlantRunProxySensor(CoordinatorEntity[PlantRunCoordinator], SensorEntity):
 
     async def async_added_to_hass(self) -> None:
         """Handle entity which will be added."""
+        self._removed = False
         await super().async_added_to_hass()
-        self._track_source_entity()
+        if self._removed or getattr(self, "hass", None) is None:
+            return
+        if not self._remove_source_on_remove_registered:
+            self._remove_source_on_remove_registered = True
+            self.async_on_remove(self._on_entity_remove)
+        if not self._sync_binding_from_run():
+            self._attr_native_value = None
+            self.async_write_ha_state()
+            return
+        if self._remove_source_listener is None:
+            self._track_source_entity()
         self._load_current_source_state(write_state=True)
 
 

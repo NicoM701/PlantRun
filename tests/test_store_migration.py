@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import sys
 import types
@@ -15,6 +16,10 @@ def _load_module(name: str, path: Path):
     sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
+
+
+class _Hass:
+    async_create_task = staticmethod(lambda coro, *_args, **_kwargs: asyncio.ensure_future(coro))
 
 
 class _StubStore:
@@ -124,7 +129,7 @@ class TestStoreMigration(unittest.TestCase):
         )
 
     def test_async_load_preserves_legacy_runs_without_exposing_them(self) -> None:
-        storage = PlantRunStorage(object())
+        storage = PlantRunStorage(_Hass())
         storage._store.saved = {
             "schema_version": 2,
             "active_run_id": "missing-run",
@@ -175,11 +180,11 @@ class TestStoreMigration(unittest.TestCase):
                 initial_stage="Germination",
             )
         )
-        storage = PlantRunStorage(object())
+        storage = PlantRunStorage(_Hass())
 
         asyncio.run(storage.async_commit_domain(domain))
         saved = storage._store.saved
-        restored = PlantRunStorage(object())
+        restored = PlantRunStorage(_Hass())
         restored._store.saved = saved
         asyncio.run(restored.async_load())
 
@@ -190,7 +195,7 @@ class TestStoreMigration(unittest.TestCase):
         import asyncio
 
         models = sys.modules["custom_components.plantrun.models"]
-        storage = PlantRunStorage(object())
+        storage = PlantRunStorage(_Hass())
         run = models.RunData(
             friendly_name="Service Run",
             start_time="2026-08-25T16:00:00+02:00",
@@ -211,7 +216,7 @@ class TestStoreMigration(unittest.TestCase):
         import asyncio
 
         models = sys.modules["custom_components.plantrun.models"]
-        storage = PlantRunStorage(object())
+        storage = PlantRunStorage(_Hass())
         run = models.RunData(
             friendly_name="Service Run",
             start_time="2026-08-25T16:00:00+02:00",
@@ -237,7 +242,7 @@ class TestStoreMigration(unittest.TestCase):
         import asyncio
 
         models = sys.modules["custom_components.plantrun.models"]
-        storage = PlantRunStorage(object())
+        storage = PlantRunStorage(_Hass())
         run = models.RunData(
             friendly_name="Photo Run",
             start_time="2026-08-25T16:00:00+02:00",
@@ -295,7 +300,7 @@ class TestStoreMigration(unittest.TestCase):
                 initial_stage="Germination",
             )
         )
-        storage = PlantRunStorage(object())
+        storage = PlantRunStorage(_Hass())
         asyncio.run(storage.async_commit_domain(domain))
         asyncio.run(storage.async_set_active_run_id(second.id))
 
@@ -337,7 +342,7 @@ class TestStoreMigration(unittest.TestCase):
             )
         )
         domain.finish_run(run.id, planted_at + timedelta(days=80))
-        storage = PlantRunStorage(object())
+        storage = PlantRunStorage(_Hass())
 
         asyncio.run(storage.async_commit_domain(domain))
 

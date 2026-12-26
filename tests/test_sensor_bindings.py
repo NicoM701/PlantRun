@@ -68,8 +68,13 @@ def _install_homeassistant_stubs() -> None:
         def __init__(self, data=None) -> None:
             self.data = data or {}
 
+    def callback(func):
+        func._hass_callback = True
+        return func
+
     core.HomeAssistant = HomeAssistant
     core.Event = Event
+    core.callback = callback
     sys.modules["homeassistant.core"] = core
 
     entity_platform = types.ModuleType("homeassistant.helpers.entity_platform")
@@ -515,8 +520,9 @@ class TestProxyStateChangeThreadSafety(unittest.TestCase):
         )
         captured["callback"](event)
 
-        self.assertEqual(calls["scheduled"], 1)
-        self.assertEqual(calls["written"], 0)
+        self.assertTrue(getattr(captured["callback"], "_hass_callback", False))
+        self.assertEqual(calls["written"], 1)
+        self.assertEqual(calls["scheduled"], 0)
 
 
 if __name__ == "__main__":

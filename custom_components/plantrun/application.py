@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, AsyncIterator, Callable, Mapping, Protocol
 
 from .domain import (
     BindingDraft,
@@ -92,6 +93,32 @@ class PlantRunApplication:
     def __init__(self, storage: DomainStorage) -> None:
         self._storage = storage
         self._command_lock = asyncio.Lock()
+        self._closed = False
+
+    @asynccontextmanager
+    async def writing(self) -> AsyncIterator[None]:
+        """Take turns with every other writer, from reading the state until it is saved.
+
+        Each save replaces the whole document, so a writer outside of this loses data. Do not
+        wait in here for the network, for a PlantRun service or for another command.
+        """
+
+        async with self._command_lock:
+            if self._closed:
+                raise CommandError("PlantRun ist gerade nicht geladen. Bitte erneut versuchen.")
+            yield
+
+    async def async_finish(self) -> None:
+        """Wait for the running writer."""
+
+        async with self._command_lock:
+            pass
+
+    async def async_close(self) -> None:
+        """Wait for the running writer and refuse later ones. The next setup reads the file."""
+
+        async with self._command_lock:
+            self._closed = True
 
     def state(self) -> dict[str, Any]:
         """Return the complete frontend state without leaking mutable records."""
@@ -127,7 +154,7 @@ class PlantRunApplication:
         if not isinstance(payload, Mapping):
             raise CommandError("payload must be an object")
 
-        async with self._command_lock:
+        async with self.writing():
             before = self.state()
             if guard and not guard(before):
                 raise CommandError("Der Zeltbesuch ist nicht mehr aktuell.")
@@ -497,56 +524,18 @@ class PlantRunApplication:
                 self._command_create_run(domain, run_payload)
                 continue
 
-            plant = next(item for item in snapshot.plants if item.id == existing.plant_id)
-            tent = next(item for item in snapshot.tents if item.id == existing.tent_id)
-            expected_time = _iso_time(run_payload.get("planted_at"), "planted_at")
-            raw_stage_plan = run_payload.get("stage_plan") or DEFAULT_STAGE_PLAN
-            if not isinstance(raw_stage_plan, (list, tuple)):
-                raise CommandError("stage_plan must be a list")
-            expected_stage_plan = tuple(str(stage) for stage in raw_stage_plan)
-            expected_strain = _optional_text(run_payload.get("strain"))
-            existing_strain = plant.strain
-            raw_duration = _mapping(run_payload.get("duration"), "duration")
-            expected_duration = None
-            if raw_duration:
-                expected_duration = SourcedDuration(
-                    minimum_days=_integer(
-                        raw_duration.get("minimum_days", raw_duration.get("min_days")),
-                        "duration.minimum_days",
-                    ),
-                    maximum_days=_integer(
-                        raw_duration.get("maximum_days", raw_duration.get("max_days")),
-                        "duration.maximum_days",
-                    ),
-                    meaning=_text(raw_duration.get("meaning"), "duration.meaning"),
-                    start_event=_text(raw_duration.get("start_event"), "duration.start_event"),
-                    source=_text(raw_duration.get("source"), "duration.source"),
-                    original_wording=_text(
-                        raw_duration.get("original_wording", raw_duration.get("original_text")),
-                        "duration.original_wording",
-                    ),
-                )
-            if (
-                tent.name != tent_name
-                or plant.name != _text(run_payload.get("plant_name"), "plant_name")
-                or existing.planted_at != expected_time
-                or existing.stage_plan != expected_stage_plan
-                or existing.current_stage != _text(
-                    run_payload.get("initial_stage", expected_stage_plan[0]),
-                    "initial_stage",
-                )
-                or (existing_strain.name if existing_strain else None) != expected_strain
-                or (existing_strain.breeder if existing_strain else None)
-                != _optional_text(run_payload.get("breeder"))
-                or (existing_strain.duration if existing_strain else None) != expected_duration
-                or plant.container != _optional_text(run_payload.get("container"))
-                or plant.substrate != _optional_text(run_payload.get("substrate"))
-                or tent.light_schedule != _optional_text(run_payload.get("light_schedule"))
+            expected = PlantRunDomain()
+            self._command_create_run(expected, run_payload)
+            if self._imported_run_facts(snapshot, run_name) != self._imported_run_facts(
+                expected.snapshot(), run_name
             ):
                 raise CommandError(f"import collision for Run '{run_name}'")
 
         snapshot = domain.snapshot()
-        tent = next((item for item in snapshot.tents if item.name == tent_name), None)
+        tent = next(
+            (item for item in snapshot.tents if item.name.casefold() == tent_name.casefold()),
+            None,
+        )
         if tent is None and raw_entries:
             raise CommandError("import bundle has Journal Entries but no Tent")
         runs_by_name = {run.name: run for run in snapshot.runs}
@@ -592,3 +581,20 @@ class PlantRunApplication:
                     ),
                 )
             )
+
+    @staticmethod
+    def _imported_run_facts(snapshot: Any, run_name: str) -> tuple[Any, ...]:
+        """Return immutable identity facts for matching a retried ledger import."""
+        run = next(item for item in snapshot.runs if item.name == run_name)
+        plant = next(item for item in snapshot.plants if item.id == run.plant_id)
+        tent = next(item for item in snapshot.tents if item.id == run.tent_id)
+        return (
+            tent.name.casefold(),
+            plant.name,
+            plant.strain,
+            plant.container,
+            plant.substrate,
+            run.planted_at,
+            run.stage_plan,
+            run.stage_history[0].to_stage,
+        )

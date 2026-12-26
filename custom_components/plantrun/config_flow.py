@@ -1,5 +1,6 @@
 """Config flow for PlantRun integration."""
 import logging
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import Any
 
@@ -75,14 +76,18 @@ class PlantRunOptionsFlowHandler(config_entries.OptionsFlow):
     @property
     def _storage(self):
         """Return the storage instance attached to this config entry."""
+        return self._from_runtime("storage")
+
+    def _from_runtime(self, key: str) -> Any:
+        """Return one part of the runtime data attached to this config entry."""
         runtime_data = getattr(self.plantrun_config_entry, "runtime_data", None)
-        if isinstance(runtime_data, dict) and runtime_data.get("storage") is not None:
-            return runtime_data["storage"]
+        if isinstance(runtime_data, dict) and runtime_data.get(key) is not None:
+            return runtime_data[key]
 
         domain_data = getattr(getattr(self, "hass", None), "data", {}).get(DOMAIN, {})
         entry_data = domain_data.get(self.plantrun_config_entry.entry_id)
         if isinstance(entry_data, dict):
-            return entry_data.get("storage")
+            return entry_data.get(key)
         return None
 
     def _get_runs_dict(self, *, include_ended: bool = True):
@@ -124,6 +129,11 @@ class PlantRunOptionsFlowHandler(config_entries.OptionsFlow):
         if not normalized or "<run_id>" in normalized:
             return None
         return normalized
+
+    def _finish(self) -> FlowResult:
+        """Close the dialog while preserving existing config entry options."""
+        options = getattr(self.plantrun_config_entry, "options", None) or {}
+        return self.async_create_entry(title="", data=dict(options))
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -242,6 +252,7 @@ class PlantRunOptionsFlowHandler(config_entries.OptionsFlow):
         storage = self._storage
         if storage is None:
             return self.async_abort(reason="integration_not_ready")
+        application = self._from_runtime("application")
 
         if user_input is not None:
             # 1) Deterministically create and persist a specific run object.
@@ -272,8 +283,10 @@ class PlantRunOptionsFlowHandler(config_entries.OptionsFlow):
             target_days = self._create_target_days if self._create_target_days is not None else 84
             new_run.base_config = {"target_days": target_days}
 
-            await storage.async_add_run(new_run)
-            await storage.async_set_active_run_id(new_run.id)
+            # Take turns with the panel, but not for the services called below. They do so themselves.
+            async with application.writing() if application else nullcontext():
+                await storage.async_add_run(new_run)
+                await storage.async_set_active_run_id(new_run.id)
 
             # 3) Bind sensors explicitly to the created run id.
             metrics_map = {
@@ -301,7 +314,7 @@ class PlantRunOptionsFlowHandler(config_entries.OptionsFlow):
                         blocking=True,
                     )
 
-            return self.async_create_entry(title="", data={})
+            return self._finish()
 
         schema_dict = {}
         
@@ -379,7 +392,7 @@ class PlantRunOptionsFlowHandler(config_entries.OptionsFlow):
         if user_input is not None:
             run_data = {"run_id": self._target_run_id, "phase_name": user_input["phase_name"]}
             await self.hass.services.async_call(DOMAIN, "add_phase", run_data, blocking=True)
-            return self.async_create_entry(title="", data={})
+            return self._finish()
 
         phases = {
             "Seedling": "Seedling",
@@ -398,7 +411,7 @@ class PlantRunOptionsFlowHandler(config_entries.OptionsFlow):
         if user_input is not None:
             run_data = {"run_id": self._target_run_id, "text": user_input["text"]}
             await self.hass.services.async_call(DOMAIN, "add_note", run_data, blocking=True)
-            return self.async_create_entry(title="", data={})
+            return self._finish()
 
         return self.async_show_form(
             step_id="add_note",
@@ -425,7 +438,7 @@ class PlantRunOptionsFlowHandler(config_entries.OptionsFlow):
                     run_data,
                     blocking=True,
                 )
-                return self.async_create_entry(title="", data={})
+                return self._finish()
 
         metrics = {
             "temperature": "Temperature",
@@ -456,7 +469,7 @@ class PlantRunOptionsFlowHandler(config_entries.OptionsFlow):
             if user_input.get("confirm"):
                 run_data = {"run_id": self._target_run_id}
                 await self.hass.services.async_call(DOMAIN, "end_run", run_data, blocking=True)
-            return self.async_create_entry(title="", data={})
+            return self._finish()
 
         return self.async_show_form(
             step_id="end_run",

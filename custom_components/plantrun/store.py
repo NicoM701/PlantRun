@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import logging
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
@@ -19,12 +20,40 @@ from .domain import (
     PlantRunDomain,
     RunDraft,
     StrainIdentity,
+    ValidationError,
 )
 from .instrumentation import PlantRunInstrumentation
 from .models import Binding, CultivarSnapshot, Note, Phase, RunData
 
 
 _LOGGER = logging.getLogger(__name__)
+
+
+class SaveFailed(OSError):
+    """The store file was not replaced. It still holds the previous state."""
+
+
+class _ReportingStore(Store):
+    """Raise when a write fails. Home Assistant only logs it, and the lost change would count as saved."""
+
+    _write_error: Exception | None = None
+
+    async def _async_write_data(self, *args: Any) -> None:
+        self._write_error = None  # An error counts only for its own write.
+        try:
+            await super()._async_write_data(*args)
+        except Exception as err:
+            self._write_error = err
+            raise
+
+    async def async_save(self, data: dict[str, Any]) -> None:
+        self._write_error = None
+        await super().async_save(data)
+        # Flush a write HA deferred in CoreState.stopping so errors surface before media cleanup.
+        if getattr(self, "_data", None) is not None and hasattr(self, "_async_handle_write_data"):
+            await self._async_handle_write_data()
+        if self._write_error is not None:
+            raise SaveFailed("PlantRun konnte nicht speichern.") from self._write_error
 
 
 def _empty_domain_state() -> dict[str, list[dict[str, Any]]]:
@@ -54,8 +83,8 @@ def _aware_time(value: str | None, fallback: datetime | None = None) -> datetime
     if value:
         try:
             parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        except ValueError:
-            parsed = fallback or datetime.now(timezone.utc)
+        except ValueError as err:
+            raise ValidationError(f"'{value}' is not an ISO date") from err
     else:
         parsed = fallback or datetime.now(timezone.utc)
     if parsed.tzinfo is None or parsed.utcoffset() is None:
@@ -72,11 +101,16 @@ class PlantRunStorage:
         instrumentation: PlantRunInstrumentation | None = None,
     ) -> None:
         self.hass = hass
-        self._store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, STORE_KEY)
+        self._store: Store[dict[str, Any]] = _ReportingStore(hass, STORE_VERSION, STORE_KEY)
         self._instrumentation = instrumentation
         self._data = _empty_payload()
         self.domain = PlantRunDomain()
         self.runs: list[RunData] = []
+        self._on_commit: Callable[[], None] | None = None
+
+    def set_on_commit(self, callback: Callable[[], None] | None) -> None:
+        """Register a callback invoked right after a save commits in-memory state."""
+        self._on_commit = callback
 
     @staticmethod
     def _migrate_v1_to_v2(payload: dict[str, Any]) -> dict[str, Any]:
@@ -143,9 +177,8 @@ class PlantRunStorage:
         with timer:
             raw = await self._store.async_load()
         normalized, changed = self._normalize_payload(raw)
-        self.domain = PlantRunDomain.from_state(normalized["domain"])
-        self._data = normalized
-        self._refresh_projections()
+        next_domain = PlantRunDomain.from_state(normalized["domain"])
+        next_runs = self._build_projections(next_domain)
 
         compatibility_runs: list[RunData] = []
         for item in normalized.get("compatibility_runs", []):
@@ -154,9 +187,16 @@ class PlantRunStorage:
             except Exception as err:
                 changed = True
                 _LOGGER.warning("Skipping malformed compatibility Run: %s", err)
-        self.runs.extend(compatibility_runs)
+        next_runs.extend(compatibility_runs)
         if changed:
-            await self.async_save()
+            next_data = self._build_save_payload(normalized, next_domain, next_runs)
+            # Start even with a full disk. The old file stays, and the next change saves everything.
+            with suppress(SaveFailed):
+                await self._async_save_payload(next_data)
+            normalized = next_data
+        self.domain = next_domain
+        self._data = normalized
+        self.runs = next_runs
 
     def public_state(self) -> dict[str, Any]:
         state = self.domain.export_state()
@@ -170,6 +210,8 @@ class PlantRunStorage:
     async def async_commit_domain(self, candidate: PlantRunDomain) -> None:
         """Persist a complete candidate before replacing the in-memory state."""
 
+        old_domain_ids = {run["id"] for run in self.domain.export_state()["runs"]}
+        others = [run for run in self.runs if run.id not in old_domain_ids]
         next_data = copy.deepcopy(self._data)
         next_data["schema_version"] = STORE_SCHEMA_VERSION
         next_data["domain"] = candidate.export_state()
@@ -177,13 +219,21 @@ class PlantRunStorage:
         stored_active = self._data.get("active_run_id")
         active = stored_active if stored_active in active_ids else next(iter(active_ids), None)
         next_data["active_run_id"] = active
-        await self._store.async_save(next_data)
-        self._data = next_data
-        self.domain = candidate
-        self._refresh_projections()
+        run_ids = {run["id"] for run in next_data["domain"]["runs"]} | {
+            run.id for run in others
+        }
+        next_data["daily_rollups"] = {
+            run_id: days for run_id, days in self.daily_rollups.items() if run_id in run_ids
+        }
+        next_runs = self._build_projections(candidate) + others
+        await self._async_save_payload(next_data, candidate, next_runs)
 
     def _refresh_projections(self) -> None:
-        state = self.domain.export_state()
+        self.runs = self._build_projections(self.domain)
+
+    @staticmethod
+    def _build_projections(domain: PlantRunDomain) -> list[RunData]:
+        state = domain.export_state()
         plants = {item["id"]: item for item in state["plants"]}
         bindings = state["sensor_bindings"]
         entries = state["journal_entries"]
@@ -292,18 +342,73 @@ class PlantRunStorage:
                     image_source="journal" if cover_attachment_id else "plant",
                 )
             )
-        self.runs = projected
+        return projected
 
-    async def async_save(self) -> None:
+    @staticmethod
+    def _build_save_payload(
+        base_data: dict[str, Any],
+        domain: PlantRunDomain,
+        runs: list[RunData],
+    ) -> dict[str, Any]:
+        next_data = copy.deepcopy(base_data)
+        exported_domain = domain.export_state()
+        domain_ids = {run["id"] for run in exported_domain["runs"]}
+        next_data["compatibility_runs"] = [
+            run.to_dict() for run in runs if run.id not in domain_ids
+        ]
+        next_data["domain"] = exported_domain
+        next_data["schema_version"] = STORE_SCHEMA_VERSION
+        return next_data
+
+    async def _async_save_payload(
+        self,
+        next_data: dict[str, Any],
+        domain: PlantRunDomain | None = None,
+        runs: list[RunData] | None = None,
+    ) -> None:
+        """Save and publish as one step that a cancelled caller cannot split.
+
+        Nothing can stop the thread that writes the file. A caller that leaves early would end its turn,
+        and the old write could replace the next one. So it stays, however often it is cancelled.
+        """
+
         if self._instrumentation is not None:
             self._instrumentation.incr("store.save.calls")
-        domain_ids = {run["id"] for run in self.domain.export_state()["runs"]}
-        self._data["compatibility_runs"] = [
-            run.to_dict() for run in self.runs if run.id not in domain_ids
-        ]
-        self._data["domain"] = self.domain.export_state()
-        self._data["schema_version"] = STORE_SCHEMA_VERSION
-        await self._store.async_save(self._data)
+
+        async def save() -> None:
+            await self._store.async_save(next_data)
+            self._data = next_data
+            if domain is not None:
+                self.domain = domain
+            if runs is not None:
+                self.runs = runs
+            on_commit = self._on_commit
+            if on_commit is not None:
+                try:
+                    on_commit()
+                except Exception:
+                    # The write is committed. Never report a failed save or retry it.
+                    _LOGGER.exception("PlantRun could not refresh the sensor projections")
+
+        # Tracked by Home Assistant before it starts. Otherwise a shutdown also cancels the write.
+        task = self.hass.async_create_task(save(), "plantrun save", eager_start=False)
+        # A cancelled caller reports no failure. The Store has already logged it.
+        task.add_done_callback(lambda done: done.cancelled() or done.exception())
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            while not task.done():
+                try:
+                    await asyncio.wait([task])
+                except asyncio.CancelledError:
+                    # Home Assistant stops and gives up on this call. A hanging disk must not block that.
+                    if not self.hass.is_running:
+                        break
+            raise
+
+    async def async_save(self) -> None:
+        next_data = self._build_save_payload(self._data, self.domain, self.runs)
+        await self._async_save_payload(next_data)
 
     @property
     def active_run_id(self) -> str | None:
@@ -315,11 +420,14 @@ class PlantRunStorage:
         return None
 
     async def async_set_active_run_id(self, run_id: str | None) -> None:
-        self._data["active_run_id"] = run_id
-        await self.async_save()
+        next_data = self._build_save_payload(self._data, self.domain, self.runs)
+        next_data["active_run_id"] = run_id
+        await self._async_save_payload(next_data)
 
     def get_run(self, run_id: str) -> RunData | None:
-        return next((run for run in self.runs if run.id == run_id), None)
+        """Return a private copy so unsaved edits never corrupt live projections."""
+        run = next((run for run in self.runs if run.id == run_id), None)
+        return copy.deepcopy(run) if run is not None else None
 
     @property
     def daily_rollups(self) -> dict[str, dict[str, Any]]:
@@ -327,10 +435,13 @@ class PlantRunStorage:
         return value if isinstance(value, dict) else {}
 
     async def async_set_daily_rollup(self, run_id: str, day: str, summary: dict[str, Any]) -> None:
-        rollups = self.daily_rollups
-        rollups.setdefault(run_id, {})[day] = summary
-        self._data["daily_rollups"] = rollups
-        await self.async_save()
+        next_data = self._build_save_payload(self._data, self.domain, self.runs)
+        rollups = next_data.get("daily_rollups")
+        if not isinstance(rollups, dict):
+            rollups = {}
+            next_data["daily_rollups"] = rollups
+        rollups.setdefault(run_id, {})[day] = copy.deepcopy(summary)
+        await self._async_save_payload(next_data)
 
     async def async_add_run(self, run: RunData) -> None:
         candidate = PlantRunDomain.from_state(self.domain.export_state())
@@ -411,11 +522,19 @@ class PlantRunStorage:
         if raw_run is None:
             for index, run in enumerate(self.runs):
                 if run.id == updated_run.id:
-                    self.runs[index] = updated_run
-                    await self.async_save()
+                    next_runs = list(self.runs)
+                    next_runs[index] = copy.deepcopy(updated_run)
+                    next_data = self._build_save_payload(self._data, self.domain, next_runs)
+                    await self._async_save_payload(next_data, runs=next_runs)
                     return
             return
 
+        # Services edit the live run. Restore it first, so a refused change does not stay in it.
+        # Runs outside of the domain exist only in this list, so keep them.
+        domain_ids = {item["id"] for item in exported["runs"]}
+        others = [run for run in self.runs if run.id not in domain_ids]
+        self._refresh_projections()
+        self.runs += others
         candidate = PlantRunDomain.from_state(exported)
         snapshot = candidate.snapshot()
         domain_run = next(item for item in snapshot.runs if item.id == updated_run.id)
@@ -424,10 +543,16 @@ class PlantRunStorage:
         raw_plant = plants[0] if isinstance(plants, list) and plants and isinstance(plants[0], dict) else {}
         strain = domain_plant.strain
         if updated_run.cultivar and updated_run.cultivar.name:
+            name, breeder = updated_run.cultivar.name, updated_run.cultivar.breeder
+            same_strain = (
+                strain is not None
+                and strain.name == name
+                and strain.breeder in (None, breeder)
+            )
             strain = StrainIdentity(
-                name=updated_run.cultivar.name,
-                breeder=updated_run.cultivar.breeder,
-                duration=domain_plant.strain.duration if domain_plant.strain else None,
+                name=name,
+                breeder=breeder,
+                duration=strain.duration if same_strain else None,
             )
         source_image = updated_run.image_url
         if domain_plant.cover_attachment_id:
@@ -484,7 +609,7 @@ class PlantRunStorage:
             entry = current_entries.get(note.id)
             draft = JournalDraft(
                 tent_id=domain_run.tent_id,
-                run_ids=(updated_run.id,),
+                run_ids=entry.run_ids if entry else (updated_run.id,),
                 entry_type=entry.entry_type if entry else None,
                 text=note.text,
                 occurred_at=_aware_time(note.timestamp, domain_run.planted_at),
@@ -547,10 +672,17 @@ class PlantRunStorage:
         harvest_details = dict(domain_run.harvest_details)
         if updated_run.dry_yield_grams is not None:
             harvest_details["dry_yield_g"] = updated_run.dry_yield_grams
+        else:
+            harvest_details.pop("dry_yield_g", None)
         if updated_run.status == "ended" and domain_run.status == "active":
+            ended_at = (
+                _aware_time(updated_run.end_time)
+                if updated_run.end_time
+                else max(datetime.now(timezone.utc), domain_run.planted_at)
+            )
             candidate.finish_run(
                 updated_run.id,
-                _aware_time(updated_run.end_time, domain_run.planted_at),
+                ended_at,
                 harvest_details=harvest_details,
             )
         elif harvest_details != dict(domain_run.harvest_details):

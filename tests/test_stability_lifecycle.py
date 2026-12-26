@@ -158,6 +158,7 @@ def _install_homeassistant_stubs() -> None:
 
     core.HomeAssistant = HomeAssistant
     core.ServiceCall = ServiceCall
+    core.HassJob = lambda target: target
     core.callback = callback
     sys.modules["homeassistant.core"] = core
     event = types.ModuleType("homeassistant.helpers.event")
@@ -441,6 +442,7 @@ class StabilityLifecycleTests(unittest.TestCase):
 
         store_mod = types.ModuleType("custom_components.plantrun.store")
         store_mod.PlantRunStorage = FakeStorage
+        store_mod.SaveFailed = type("SaveFailed", (OSError,), {})
         sys.modules["custom_components.plantrun.store"] = store_mod
 
         cls.config_flow = _load_module("custom_components.plantrun.config_flow", PLANTRUN_DIR / "config_flow.py")
@@ -469,6 +471,7 @@ class StabilityLifecycleTests(unittest.TestCase):
             config=FakeConfig(self.tmpdir),
             services=services,
             config_entries=FakeConfigEntries(),
+            async_add_shutdown_job=lambda _job: None,
             async_add_executor_job=async_add_executor_job,
             entity_registry=FakeEntityRegistry(),
             device_registry=FakeDeviceRegistry(),
@@ -521,6 +524,36 @@ class StabilityLifecycleTests(unittest.TestCase):
         asyncio.run(self.integration.async_unload_entry(hass, entry))
         self.assertTrue(prompt._closed)
         self.assertFalse(listeners)
+
+    def test_failed_platform_unload_keeps_entry_usable_until_retry(self):
+        hass = self._build_hass()
+        entry = sys.modules["homeassistant.config_entries"].ConfigEntry("entry-retry")
+        asyncio.run(self.integration.async_setup_entry(hass, entry))
+        original = entry.runtime_data
+        real_unload = hass.config_entries.async_unload_platforms
+
+        async def refuse(*_args):
+            return False
+
+        async def interrupt(*_args):
+            raise asyncio.CancelledError()
+
+        for attempt in (refuse, interrupt):
+            hass.config_entries.async_unload_platforms = attempt
+            if attempt is refuse:
+                self.assertFalse(asyncio.run(self.integration.async_unload_entry(hass, entry)))
+            else:
+                with self.assertRaises(asyncio.CancelledError):
+                    asyncio.run(self.integration.async_unload_entry(hass, entry))
+            self.assertIs(entry.runtime_data, original)
+            self.assertIs(hass.data[self.integration.DOMAIN][entry.entry_id], original)
+            self.assertFalse(original["unloading"])
+            self.assertFalse(original["prompt"]._closed)
+
+        hass.config_entries.async_unload_platforms = real_unload
+        self.assertTrue(asyncio.run(self.integration.async_unload_entry(hass, entry)))
+        self.assertIsNone(entry.runtime_data)
+        self.assertTrue(original["prompt"]._closed)
 
     def test_setup_entry_sets_runtime_data_and_registers_module_panel_once(self):
         frontend = sys.modules["homeassistant.components.frontend"]

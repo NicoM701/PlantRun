@@ -33,8 +33,7 @@ class BackendHistoryContractTests(unittest.TestCase):
     def test_proxy_sensor_exposes_history_context_and_clears_value_when_unavailable(self):
         source = SENSOR_PY.read_text(encoding="utf-8")
         self.assertIn('"history_context": context', source)
-        self.assertIn('if not self._sync_binding_from_run() or not self.available:', source)
-        self.assertIn('self._attr_native_value = None', source)
+        # Runtime value clearing is checked in test_sensor_ordering.py.
 
 
 if __name__ == "__main__":
